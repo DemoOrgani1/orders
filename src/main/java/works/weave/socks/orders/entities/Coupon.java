@@ -2,7 +2,6 @@ package works.weave.socks.orders.entities;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import org.springframework.data.annotation.Id;
-import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 import works.weave.socks.orders.values.DiscountType;
 
@@ -22,8 +21,10 @@ public class Coupon {
     @Id
     private String id;
 
-    /** Stored upper-case; lookups are case-insensitive. */
-    @Indexed(unique = true)
+    /**
+     * Stored upper-case; lookups are case-insensitive. Unique: the index is created by CouponSeeder after
+     * startup rather than with @Indexed, so the service can still start while the database is unreachable.
+     */
     private String code;
 
     private DiscountType type;
