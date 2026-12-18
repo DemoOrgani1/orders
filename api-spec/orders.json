@@ -254,6 +254,18 @@
                 },
                 "total": {
                     "type": "number"
+                },
+                "subtotal": {
+                    "type": "number"
+                },
+                "shipping": {
+                    "type": "number"
+                },
+                "discount": {
+                    "type": "number"
+                },
+                "couponCode": {
+                    "type": ["string", "null"]
                 }
             },
             "required": [

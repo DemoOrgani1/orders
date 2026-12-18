@@ -27,5 +27,35 @@ Checkout the API Spec [here](http://microservices-demo.github.io/api/index?url=h
 # Use
 `curl http://localhost:8082`
 
+## Coupons
+
+Coupons give a `FIXED` amount or a `PERCENTAGE` off the item subtotal (never shipping), one per order.
+A coupon can have an optional `expiresAt` date (null = never expires), an optional `minimumOrderValue`
+(compared with the item subtotal) and an `active` flag. Codes are stored upper-case and matched
+case-insensitively at checkout. Two demo coupons are seeded when the collection is empty:
+`SAVE10` (10% off) and `FIVEOFF` ($5 off orders of $25 or more).
+
+The admin endpoints are internal (no authentication, not proxied by the front-end):
+
+```
+# create
+curl -XPOST -H 'Content-type: application/json' http://localhost:8082/coupons \
+  -d '{"code": "WINTER20", "type": "PERCENTAGE", "value": 20, "minimumOrderValue": 30, "expiresAt": "2027-01-31T23:59:59.000+0000"}'
+# list / look up / disable
+curl http://localhost:8082/coupons
+curl http://localhost:8082/coupons/search/code?code=WINTER20
+curl -XPATCH -H 'Content-type: application/json' http://localhost:8082/coupons/<id> -d '{"active": false}'
+```
+
+Preview a coupon against a cart (used by the front-end; 406 with `message` when the coupon cannot be used):
+
+```
+curl -XPOST -H 'Content-type: application/json' http://localhost:8082/coupons/quote \
+  -d '{"code": "save10", "items": "http://carts/carts/<customerId>/items"}'
+```
+
+To use a coupon on an order, add `"coupon": "SAVE10"` to the `POST /orders` body. Orders then record
+`subtotal`, `shipping`, `discount`, `couponCode` and the charged `total`.
+
 # Push
 `GROUP=weaveworksdemos COMMIT=test ./scripts/push.sh`

@@ -38,6 +38,17 @@ public class CustomerOrder {
 
     private float total;
 
+    /** Item subtotal before discount and shipping. 0 on orders placed before coupons existed. */
+    private float subtotal;
+
+    private float shipping;
+
+    /** Amount taken off the item subtotal by the coupon; 0 when no coupon was used. */
+    private float discount;
+
+    /** Upper-case coupon code used on this order, or null. */
+    private String couponCode;
+
     public CustomerOrder() {
     }
 
@@ -64,6 +75,11 @@ public class CustomerOrder {
                 ", card=" + card +
                 ", items=" + items +
                 ", date=" + date +
+                ", subtotal=" + subtotal +
+                ", shipping=" + shipping +
+                ", discount=" + discount +
+                ", couponCode='" + couponCode + '\'' +
+                ", total=" + total +
                 '}';
     }
 
@@ -143,5 +159,37 @@ public class CustomerOrder {
 
     public void setTotal(float total) {
         this.total = total;
+    }
+
+    public float getSubtotal() {
+        return subtotal;
+    }
+
+    public void setSubtotal(float subtotal) {
+        this.subtotal = subtotal;
+    }
+
+    public float getShipping() {
+        return shipping;
+    }
+
+    public void setShipping(float shipping) {
+        this.shipping = shipping;
+    }
+
+    public float getDiscount() {
+        return discount;
+    }
+
+    public void setDiscount(float discount) {
+        this.discount = discount;
+    }
+
+    public String getCouponCode() {
+        return couponCode;
+    }
+
+    public void setCouponCode(String couponCode) {
+        this.couponCode = couponCode;
     }
 }

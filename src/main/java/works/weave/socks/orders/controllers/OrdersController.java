@@ -14,12 +14,18 @@ import org.springframework.web.bind.annotation.*;
 import works.weave.socks.orders.config.OrdersConfigurationProperties;
 import works.weave.socks.orders.entities.*;
 import works.weave.socks.orders.repositories.CustomerOrderRepository;
+import works.weave.socks.orders.resources.CouponQuoteRequest;
+import works.weave.socks.orders.resources.CouponQuoteResponse;
 import works.weave.socks.orders.resources.NewOrderResource;
 import works.weave.socks.orders.services.AsyncGetService;
+import works.weave.socks.orders.services.CouponService;
+import works.weave.socks.orders.values.CouponQuote;
 import works.weave.socks.orders.values.PaymentRequest;
 import works.weave.socks.orders.values.PaymentResponse;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Calendar;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -34,8 +40,13 @@ import java.util.regex.Pattern;
 public class OrdersController {
     private final Logger LOG = LoggerFactory.getLogger(getClass());
 
+    static final float SHIPPING = 4.99F;
+
     @Autowired
     private OrdersConfigurationProperties config;
+
+    @Autowired
+    private CouponService couponService;
 
     @Autowired
     private AsyncGetService asyncGetService;
@@ -73,7 +84,11 @@ public class OrdersController {
             });
             LOG.debug("End of calls.");
 
-            float amount = calculateTotal(itemsFuture.get(timeout, TimeUnit.SECONDS));
+            // Price the order; an invalid coupon throws InvalidCouponException (406) before payment is attempted.
+            float subtotal = calculateSubtotal(itemsFuture.get(timeout, TimeUnit.SECONDS));
+            CouponQuote couponQuote = hasCoupon(item.coupon) ? couponService.quote(item.coupon, subtotal) : null;
+            float discount = couponQuote == null ? 0F : couponQuote.getDiscount();
+            float amount = calculateTotal(subtotal, discount);
 
             // Call payment service to make sure they've paid
             PaymentRequest paymentRequest = new PaymentRequest(
@@ -112,6 +127,10 @@ public class OrdersController {
                     shipmentFuture.get(timeout, TimeUnit.SECONDS),
                     Calendar.getInstance().getTime(),
                     amount);
+            order.setSubtotal(roundToCents(subtotal));
+            order.setShipping(SHIPPING);
+            order.setDiscount(discount);
+            order.setCouponCode(couponQuote == null ? null : couponQuote.getCode());
             LOG.debug("Received data: " + order.toString());
 
             CustomerOrder savedOrder = customerOrderRepository.save(order);
@@ -151,12 +170,59 @@ public class OrdersController {
 //        return ResponseEntity.ok(resources);
 //    }
 
-    private float calculateTotal(List<Item> items) {
-        float amount = 0F;
-        float shipping = 4.99F;
-        amount += items.stream().mapToDouble(i -> i.getQuantity() * i.getUnitPrice()).sum();
-        amount += shipping;
-        return amount;
+    /**
+     * Previews a coupon against the items in a cart. Uses the same arithmetic as {@link #newOrder}, so the
+     * preview matches what will be charged. An invalid coupon returns 406 with the reason in "message".
+     */
+    @RequestMapping(path = "/coupons/quote", consumes = MediaType.APPLICATION_JSON_VALUE, method = RequestMethod.POST)
+    public
+    @ResponseBody
+    CouponQuoteResponse quoteCoupon(@RequestBody CouponQuoteRequest request) {
+        if (request.items == null) {
+            throw new InvalidOrderException("Coupon quote requires items.");
+        }
+        try {
+            List<Item> items = asyncGetService.getDataList(request.items, new
+                    ParameterizedTypeReference<List<Item>>() {
+            }).get(timeout, TimeUnit.SECONDS);
+            float subtotal = calculateSubtotal(items);
+            CouponQuote quote = couponService.quote(request.code, subtotal);
+
+            CouponQuoteResponse response = new CouponQuoteResponse();
+            response.code = quote.getCode();
+            response.type = quote.getType();
+            response.value = quote.getValue();
+            response.subtotal = quote.getSubtotal();
+            response.discount = quote.getDiscount();
+            response.shipping = SHIPPING;
+            response.total = calculateTotal(subtotal, quote.getDiscount());
+            return response;
+        } catch (TimeoutException e) {
+            throw new IllegalStateException("Unable to quote coupon due to timeout from the carts service.", e);
+        } catch (InterruptedException | IOException | ExecutionException e) {
+            throw new IllegalStateException("Unable to quote coupon due to unspecified IO error.", e);
+        }
+    }
+
+    private static boolean hasCoupon(String code) {
+        return code != null && !code.trim().isEmpty();
+    }
+
+    private static float calculateSubtotal(List<Item> items) {
+        return (float) items.stream().mapToDouble(i -> i.getQuantity() * i.getUnitPrice()).sum();
+    }
+
+    /** total = subtotal - discount + shipping, each rounded to cents. */
+    static float calculateTotal(float subtotal, float discount) {
+        return money(subtotal).subtract(money(discount)).add(money(SHIPPING)).floatValue();
+    }
+
+    private static float roundToCents(float amount) {
+        return money(amount).floatValue();
+    }
+
+    private static BigDecimal money(float amount) {
+        return new BigDecimal(Float.toString(amount)).setScale(2, RoundingMode.HALF_UP);
     }
 
     @ResponseStatus(value = HttpStatus.NOT_ACCEPTABLE)
