@@ -99,13 +99,40 @@ curl -XPOST -H 'Content-type: application/json' http://localhost:8082/orders/<or
 curl -XPOST http://localhost:8082/orders/<orderId>/ship
 ```
 
+#### Stock is never lost
+
+Each order's reservation has an id (`reservationId` on the order), so the catalogue takes its stock at most once
+and a release gives back exactly what it took, at most once. Before the catalogue is asked, a `pendingReservation`
+record is written; it is removed once the order is saved (or the reservation is refused or released). The
+**stock reconciler** runs every `STOCK_RECONCILE_INTERVAL_MS` (default 60000) and:
+
+- releases pending reservations older than `STOCK_PENDING_TIMEOUT_SECONDS` (default 300) that no saved order owns
+  (checkout crashed, or the catalogue timed out and nobody knows whether stock was taken; releasing by id is safe
+  either way);
+- retries the release for cancelled orders whose stock wasn't restored (`stockRestored: false`), claiming each
+  one first so only one orders instance retries it.
+
+Cancelling releases by `reservationId`; orders placed before reservation ids release by their items.
+
 ### Dispatch
 
 Checkout does **not** contact shipping. An order is handed to shipping when it is dispatched, which happens
 automatically once it has been Placed for the cancellation window (`DISPATCH_WINDOW_SECONDS`, default 1800 =
 30 minutes; checked every `DISPATCH_INTERVAL_MS`, default 60000), or earlier through `POST /orders/<id>/ship`.
 Dispatch claims the order atomically (Placed → Shipped, so it can no longer be cancelled and only one instance
-ships it), then sends the shipment; if shipping can't be reached the order goes back to Placed and is retried.
+ships it), then sends the shipment.
+
+- If shipping **definitely** refused (connection refused, or it answered with an error status) the order goes back
+  to Placed and is retried with exponential backoff (`dispatchAttempts`, `nextDispatchAt`: 1, 2, 4 … minutes,
+  at most 30), so one failing order can't hold up the others.
+- If it is **unknown** whether shipping took it (a timeout), or shipping took it but recording that failed, the
+  order stays Shipped with `shipmentConfirmed: false` and an `UNCONFIRMED SHIPMENT` log line. It is never sent
+  twice and can't be cancelled; staff check it by hand (shipping keeps no record to reconcile against).
+  Confirmed dispatches have `shipmentConfirmed: true`.
+
+The generic Spring Data REST writes on orders (`POST /orders` without the checkout body, `PUT`, `PATCH`,
+`DELETE /orders/{id}`) are not exported; orders are only read over REST and changed by checkout, cancel and
+dispatch.
 A cancelled order is therefore never sent to shipping. Orders placed before this change already had their
 shipment sent at checkout and are not sent again.
 

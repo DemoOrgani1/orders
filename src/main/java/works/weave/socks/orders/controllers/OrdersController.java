@@ -21,7 +21,7 @@ import works.weave.socks.orders.services.AsyncGetService;
 import works.weave.socks.orders.services.InvalidBasketException;
 import works.weave.socks.orders.services.InvalidCouponException;
 import works.weave.socks.orders.services.PricingService;
-import works.weave.socks.orders.services.StockService;
+import works.weave.socks.orders.services.ReservationService;
 import works.weave.socks.orders.services.OrderStatusService;
 import works.weave.socks.orders.resources.CancelOrderRequest;
 import works.weave.socks.orders.values.OrderStatus;
@@ -51,7 +51,7 @@ public class OrdersController {
     private PricingService pricingService;
 
     @Autowired
-    private StockService stockService;
+    private ReservationService reservationService;
 
     @Autowired
     private OrderStatusService orderStatusService;
@@ -104,17 +104,19 @@ public class OrdersController {
             float amount = pricing.getTotal();
 
             // Take the stock before charging, all or nothing: an out-of-stock sock refuses the order (406, naming
-            // it) without charging. Everything after this point puts the stock back if it fails.
-            stockService.reserve(items);
+            // it) without charging. Everything after this point puts the stock back if it fails. The reservation
+            // has an id, so a reservation that times out is released later by the StockReconciler.
+            String reservationId = reservationService.reserve(items);
             boolean placed = false;
             try {
-                CustomerOrder saved = payShipAndSave(customerId, items, pricing, amount,
+                CustomerOrder saved = payShipAndSave(customerId, items, pricing, amount, reservationId,
                         addressFuture, customerFuture, cardFuture);
                 placed = true;
+                reservationService.placed(reservationId);
                 return saved;
             } finally {
                 if (!placed) {
-                    stockService.release(items);
+                    reservationService.abandon(reservationId, items);
                 }
             }
         } catch (TimeoutException e) {
@@ -125,6 +127,7 @@ public class OrdersController {
     }
 
     private CustomerOrder payShipAndSave(String customerId, List<Item> items, Pricing pricing, float amount,
+                                         String reservationId,
                                          Future<Resource<Address>> addressFuture,
                                          Future<Resource<Customer>> customerFuture,
                                          Future<Resource<Card>> cardFuture)
@@ -175,6 +178,7 @@ public class OrdersController {
             order.setMemberDiscount(pricing.getMemberDiscount());
             order.setShippingDiscount(pricing.getShippingDiscount());
             order.setStatus(OrderStatus.PLACED);
+            order.setReservationId(reservationId);
             LOG.debug("Received data: " + order.toString());
 
             CustomerOrder savedOrder = customerOrderRepository.save(order);

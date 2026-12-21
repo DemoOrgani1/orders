@@ -54,6 +54,10 @@ public class UnitDispatchScheduler {
                 ((com.mongodb.DBObject) query.getValue().getQueryObject().get("date")).get("$lte"));
         assertEquals(DispatchScheduler.BATCH, query.getValue().getLimit());
         assertTrue(query.getValue().getSortObject().toString(), query.getValue().getSortObject().toString().contains("date"));
+        // orders in backoff are skipped until nextDispatchAt
+        assertTrue(criteria, criteria.contains("$or") && criteria.contains("nextDispatchAt"));
+        assertTrue(criteria, criteria.contains(String.valueOf(java.util.Date.from(NOW).getTime()))
+                || criteria.contains("2026-12-21T12:00:00"));
     }
 
     @Test

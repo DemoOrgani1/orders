@@ -58,10 +58,16 @@ public class DispatchScheduler {
         }
     }
 
-    /** Dispatches PLACED orders placed before now - window, oldest first. Returns how many were dispatched. */
+    /**
+     * Dispatches PLACED orders placed before now - window, oldest first, skipping orders whose last attempt was
+     * refused until their backoff (nextDispatchAt) has passed, so a failing order can't hold up the rest.
+     * Returns how many were dispatched.
+     */
     public int dispatchDueOrders() {
+        Date now = Date.from(clock.instant());
         Date cutoff = Date.from(clock.instant().minusSeconds(windowSeconds));
-        Query due = new Query(Criteria.where("status").is(OrderStatus.PLACED).and("date").lte(cutoff))
+        Query due = new Query(Criteria.where("status").is(OrderStatus.PLACED).and("date").lte(cutoff)
+                .orOperator(Criteria.where("nextDispatchAt").is(null), Criteria.where("nextDispatchAt").lte(now)))
                 .with(new Sort(Sort.Direction.ASC, "date"))
                 .limit(BATCH);
         List<CustomerOrder> orders = mongo.find(due, CustomerOrder.class);

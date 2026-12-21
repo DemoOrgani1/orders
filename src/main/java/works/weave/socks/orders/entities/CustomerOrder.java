@@ -2,6 +2,7 @@ package works.weave.socks.orders.entities;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.util.Calendar;
@@ -67,6 +68,28 @@ public class CustomerOrder {
     /** For cancelled orders: whether the stock was put back in the catalogue. Null otherwise. */
     private Boolean stockRestored;
 
+    /**
+     * The catalogue reservation holding this order's stock; cancelling releases it by this id, so stock can't be
+     * restored twice. Null on orders placed before reservation ids (those release by items).
+     */
+    @Indexed(sparse = true)
+    private String reservationId;
+
+    /** While a StockReconciler instance is retrying a failed stock restore, until when it holds the claim. */
+    private Date restoreClaimedUntil;
+
+    /**
+     * Whether shipping confirmed it took the shipment: true once recorded; false when dispatch timed out (shipping
+     * may or may not have it) or recording failed, which staff check by hand. Null until dispatched.
+     */
+    private Boolean shipmentConfirmed;
+
+    /** How many dispatch attempts shipping refused; null if none. */
+    private Integer dispatchAttempts;
+
+    /** After a refused dispatch, the earliest time to try again (exponential backoff); null otherwise. */
+    private Date nextDispatchAt;
+
     public CustomerOrder() {
     }
 
@@ -103,6 +126,9 @@ public class CustomerOrder {
                 ", status='" + status + '\'' +
                 ", cancelledAt=" + cancelledAt +
                 ", stockRestored=" + stockRestored +
+                ", reservationId='" + reservationId + '\'' +
+                ", shipmentConfirmed=" + shipmentConfirmed +
+                ", dispatchAttempts=" + dispatchAttempts +
                 ", total=" + total +
                 '}';
     }
@@ -263,5 +289,45 @@ public class CustomerOrder {
 
     public void setStockRestored(Boolean stockRestored) {
         this.stockRestored = stockRestored;
+    }
+
+    public String getReservationId() {
+        return reservationId;
+    }
+
+    public void setReservationId(String reservationId) {
+        this.reservationId = reservationId;
+    }
+
+    public Boolean getShipmentConfirmed() {
+        return shipmentConfirmed;
+    }
+
+    public void setShipmentConfirmed(Boolean shipmentConfirmed) {
+        this.shipmentConfirmed = shipmentConfirmed;
+    }
+
+    public Integer getDispatchAttempts() {
+        return dispatchAttempts;
+    }
+
+    public void setDispatchAttempts(Integer dispatchAttempts) {
+        this.dispatchAttempts = dispatchAttempts;
+    }
+
+    public Date getNextDispatchAt() {
+        return nextDispatchAt;
+    }
+
+    public void setNextDispatchAt(Date nextDispatchAt) {
+        this.nextDispatchAt = nextDispatchAt;
+    }
+
+    public Date getRestoreClaimedUntil() {
+        return restoreClaimedUntil;
+    }
+
+    public void setRestoreClaimedUntil(Date restoreClaimedUntil) {
+        this.restoreClaimedUntil = restoreClaimedUntil;
     }
 }

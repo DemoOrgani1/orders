@@ -23,7 +23,8 @@ import works.weave.socks.orders.services.InvalidCouponException;
 import works.weave.socks.orders.services.MembershipService;
 import works.weave.socks.orders.services.PricingService;
 import works.weave.socks.orders.services.OutOfStockException;
-import works.weave.socks.orders.services.StockService;
+import works.weave.socks.orders.services.ReservationService;
+import works.weave.socks.orders.services.StockUnavailableException;
 import org.mockito.InOrder;
 import works.weave.socks.orders.values.DiscountType;
 import works.weave.socks.orders.values.PaymentRequest;
@@ -58,7 +59,7 @@ public class UnitOrdersControllerCoupons {
     private CustomerOrderRepository orders;
     private CouponRepository coupons;
     private MembershipService memberships;
-    private StockService stock;
+    private ReservationService stock;
     private OrdersController controller;
 
     private void customerIsPremium() {
@@ -101,8 +102,9 @@ public class UnitOrdersControllerCoupons {
         ReflectionTestUtils.setField(controller, "pricingService", new PricingService(memberships,
                 new CouponService(coupons, Clock.fixed(Instant.parse("2026-06-01T12:00:00Z"), ZoneOffset.UTC))));
         ReflectionTestUtils.setField(controller, "timeout", 5L);
-        stock = mock(StockService.class);
-        ReflectionTestUtils.setField(controller, "stockService", stock);
+        stock = mock(ReservationService.class);
+        when(stock.reserve(any(List.class))).thenReturn("res-1");
+        ReflectionTestUtils.setField(controller, "reservationService", stock);
     }
 
     private static NewOrderResource order(String coupon) {
@@ -268,12 +270,30 @@ public class UnitOrdersControllerCoupons {
     @Test
     @SuppressWarnings("unchecked")
     public void stockIsReservedBeforePaymentAndKeptWhenTheOrderIsPlaced() {
-        controller.newOrder(order(null));
+        CustomerOrder saved = controller.newOrder(order(null));
 
-        InOrder inOrder = inOrder(stock, async);
+        InOrder inOrder = inOrder(stock, async, orders);
         inOrder.verify(stock).reserve(any(List.class));
         inOrder.verify(async).postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
-        verify(stock, never()).release(any(List.class));
+        inOrder.verify(orders).save(any(CustomerOrder.class));
+        inOrder.verify(stock).placed("res-1");
+        assertEquals("res-1", saved.getReservationId());
+        verify(stock, never()).abandon(anyString(), any(List.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void stockUnavailableRefusesTheOrderAndLeavesTheReservationToTheReconciler() {
+        doThrow(new StockUnavailableException("Stock could not be checked right now.", null))
+                .when(stock).reserve(any(List.class));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected StockUnavailableException");
+        } catch (StockUnavailableException expected) {
+            // ok
+        }
+        verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
+        verify(orders, never()).save(any(CustomerOrder.class));
     }
 
     @Test
@@ -288,7 +308,7 @@ public class UnitOrdersControllerCoupons {
         }
         verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
         verify(orders, never()).save(any(CustomerOrder.class));
-        verify(stock, never()).release(any(List.class)); // nothing was reserved
+        verify(stock, never()).abandon(anyString(), any(List.class)); // nothing was reserved
     }
 
     @Test
@@ -302,7 +322,8 @@ public class UnitOrdersControllerCoupons {
         } catch (IllegalStateException expected) {
             assertEquals("Payment declined", expected.getMessage());
         }
-        verify(stock).release(any(List.class));
+        verify(stock).abandon(eq("res-1"), any(List.class));
+        verify(stock, never()).placed(anyString());
         verify(orders, never()).save(any(CustomerOrder.class));
     }
 
@@ -316,7 +337,7 @@ public class UnitOrdersControllerCoupons {
         } catch (RuntimeException expected) {
             // ok
         }
-        verify(stock).release(any(List.class));
+        verify(stock).abandon(eq("res-1"), any(List.class));
     }
 
     @Test

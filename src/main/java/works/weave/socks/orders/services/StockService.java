@@ -54,11 +54,20 @@ public class StockService {
      *
      * @throws OutOfStockException       some sock is short; nothing was reserved (message names the socks)
      * @throws InvalidBasketException    a sock no longer exists or the request was invalid
-     * @throws StockUnavailableException the catalogue could not be reached or failed; on a timeout the reservation
-     *                                   may or may not have happened, so it is NOT released (logged instead)
+     * @throws StockUnavailableException the catalogue could not be reached or failed; the reservation may or may
+     *                                   not have happened. With a reservation id, releasing that id later is safe
+     *                                   either way (the StockReconciler does it)
      */
     public void reserve(List<Item> items) {
-        Map<String, Object> body = request(items);
+        reserve(null, items);
+    }
+
+    /**
+     * As {@link #reserve(List)}, under a reservation id: the catalogue takes the stock at most once for that id,
+     * so a retry can't take it twice, and {@link #release(String, List)} gives back exactly what it took.
+     */
+    public void reserve(String reservationId, List<Item> items) {
+        Map<String, Object> body = request(reservationId, items);
         try {
             restTemplate.postForEntity(config.getStockReserveUri(), body, String.class);
         } catch (HttpStatusCodeException e) {
@@ -84,9 +93,22 @@ public class StockService {
      * @return true if the catalogue confirmed the release
      */
     public boolean release(List<Item> items) {
+        return release(null, items);
+    }
+
+    /**
+     * Releases a reservation. With a reservation id the catalogue puts back exactly what that reservation took,
+     * at most once, and an id it never reserved is a successful no-op; the items are then not sent. Without an id
+     * (orders placed before reservation ids) the items are put back. Best-effort: never throws.
+     *
+     * @return true if the catalogue confirmed the release
+     */
+    public boolean release(String reservationId, List<Item> items) {
         Map<String, Object> body;
         try {
-            body = request(items);
+            body = reservationId != null
+                    ? Collections.<String, Object>singletonMap("reservationId", reservationId)
+                    : request(null, items);
         } catch (RuntimeException e) {
             LOG.warn("Nothing to release for " + items, e);
             return false;
@@ -100,8 +122,11 @@ public class StockService {
         }
     }
 
-    /** {"items":[{"id":..,"quantity":..}]} with quantities added up per sock, in basket order. */
-    static Map<String, Object> request(List<Item> items) {
+    /**
+     * {"reservationId":..,"items":[{"id":..,"quantity":..}]} with quantities added up per sock, in basket order;
+     * no reservationId when it is null.
+     */
+    static Map<String, Object> request(String reservationId, List<Item> items) {
         Map<String, Integer> totals = new LinkedHashMap<>();
         if (items != null) {
             for (Item item : items) {
@@ -121,7 +146,12 @@ public class StockService {
             line.put("quantity", total.getValue());
             lines.add(line);
         }
-        return Collections.<String, Object>singletonMap("items", lines);
+        Map<String, Object> body = new LinkedHashMap<>();
+        if (reservationId != null) {
+            body.put("reservationId", reservationId);
+        }
+        body.put("items", lines);
+        return body;
     }
 
     /** "Holy is out of stock." / "Only 2 of Colourful left." from catalogue's 409 body. */

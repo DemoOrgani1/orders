@@ -119,6 +119,37 @@ public class UnitStockService {
     }
 
     @Test
+    public void keyedReserveSendsTheReservationId() {
+        catalogue.expect(requestTo(RESERVE))
+                .andExpect(content().string("{\"reservationId\":\"res-1\",\"items\":[{\"id\":\"holy\",\"quantity\":2},{\"id\":\"colourful\",\"quantity\":1}]}"))
+                .andRespond(withSuccess("{\"status\":\"ok\"}", MediaType.APPLICATION_JSON));
+
+        stock.reserve("res-1", basket());
+
+        catalogue.verify();
+    }
+
+    @Test
+    public void keyedReleaseSendsOnlyTheReservationId() {
+        catalogue.expect(requestTo(RELEASE))
+                .andExpect(content().string("{\"reservationId\":\"res-1\"}"))
+                .andRespond(withSuccess("{\"status\":\"ok\"}", MediaType.APPLICATION_JSON));
+
+        assertTrue(stock.release("res-1", Collections.<Item>emptyList()));
+        catalogue.verify();
+    }
+
+    @Test
+    public void legacyReleaseWithoutAnIdSendsTheItems() {
+        catalogue.expect(requestTo(RELEASE))
+                .andExpect(content().string("{\"items\":[{\"id\":\"holy\",\"quantity\":2},{\"id\":\"colourful\",\"quantity\":1}]}"))
+                .andRespond(withSuccess("{\"status\":\"ok\"}", MediaType.APPLICATION_JSON));
+
+        assertTrue(stock.release(null, basket()));
+        catalogue.verify();
+    }
+
+    @Test
     public void releasingNothingIsANoOp() {
         assertFalse(stock.release(Collections.<Item>emptyList()));
         catalogue.verify();

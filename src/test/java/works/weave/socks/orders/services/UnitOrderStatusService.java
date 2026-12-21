@@ -8,6 +8,8 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.scheduling.annotation.AsyncResult;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.web.client.ResourceAccessException;
 import works.weave.socks.orders.config.OrdersConfigurationProperties;
 import works.weave.socks.orders.entities.Shipment;
 import works.weave.socks.orders.entities.CustomerOrder;
@@ -69,23 +71,35 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void cancellingAPlacedOrderRestoresItsStock() {
+    public void cancellingALegacyOrderRestoresItsStockByItems() {
         atomicUpdateReturns(order("CANCELLED", OWNER));
-        when(stock.release(any(List.class))).thenReturn(true);
+        when(stock.release(any(String.class), any(List.class))).thenReturn(true);
 
         CustomerOrder cancelled = service.cancel(ORDER, OWNER);
 
         assertEquals("CANCELLED", cancelled.getStatus());
         assertTrue(cancelled.getStockRestored());
-        verify(stock).release(eq(Collections.singletonList(new Item(null, "holy", 1, 99.99f))));
+        verify(stock).release((String) isNull(), eq(Collections.singletonList(new Item(null, "holy", 1, 99.99f))));
         verify(mongo).updateFirst(any(Query.class), any(Update.class), eq(CustomerOrder.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void cancellingAnOrderWithAReservationReleasesItById() {
+        CustomerOrder placed = order("CANCELLED", OWNER);
+        placed.setReservationId("res-1");
+        atomicUpdateReturns(placed);
+        when(stock.release(any(String.class), any(List.class))).thenReturn(true);
+
+        assertTrue(service.cancel(ORDER, OWNER).getStockRestored());
+        verify(stock).release(eq("res-1"), any(List.class));
     }
 
     @Test
     @SuppressWarnings("unchecked")
     public void theAtomicUpdateOnlyMatchesThisCustomersPlacedOrder() {
         atomicUpdateReturns(order("CANCELLED", OWNER));
-        when(stock.release(any(List.class))).thenReturn(true);
+        when(stock.release(any(String.class), any(List.class))).thenReturn(true);
 
         service.cancel(ORDER, OWNER);
 
@@ -106,7 +120,7 @@ public class UnitOrderStatusService {
     @SuppressWarnings("unchecked")
     public void failedStockReleaseIsRecordedButTheOrderStaysCancelled() {
         atomicUpdateReturns(order("CANCELLED", OWNER));
-        when(stock.release(any(List.class))).thenReturn(false);
+        when(stock.release(any(String.class), any(List.class))).thenReturn(false);
 
         CustomerOrder cancelled = service.cancel(ORDER, OWNER);
 
@@ -125,7 +139,7 @@ public class UnitOrderStatusService {
         } catch (OrderStatusConflictException e) {
             assertEquals("This order has already been cancelled.", e.getMessage());
         }
-        verify(stock, never()).release(any(List.class));
+        verify(stock, never()).release(any(String.class), any(List.class));
     }
 
     @Test
@@ -141,7 +155,7 @@ public class UnitOrderStatusService {
                 assertEquals("This order has already shipped and can't be cancelled.", e.getMessage());
             }
         }
-        verify(stock, never()).release(any(List.class));
+        verify(stock, never()).release(any(String.class), any(List.class));
     }
 
     @Test
@@ -155,7 +169,7 @@ public class UnitOrderStatusService {
         } catch (OrderNotFoundException expected) {
             // ok
         }
-        verify(stock, never()).release(any(List.class));
+        verify(stock, never()).release(any(String.class), any(List.class));
     }
 
     @Test(expected = OrderNotFoundException.class)
@@ -180,6 +194,7 @@ public class UnitOrderStatusService {
 
         assertEquals("SHIPPED", shipped.getStatus());
         assertEquals(shipment, shipped.getShipment());
+        assertTrue(shipped.getShipmentConfirmed());
         org.mockito.ArgumentCaptor<Object> body = org.mockito.ArgumentCaptor.forClass(Object.class);
         verify(async).postResource(eq(config.getShippingUri()), body.capture(), any(ParameterizedTypeReference.class));
         assertEquals(OWNER, ((Shipment) body.getValue()).getName());
@@ -199,10 +214,12 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void shippingUnavailablePutsTheOrderBackToPlaced() {
-        atomicUpdateReturns(order("SHIPPED", OWNER));
+    public void connectionRefusedPutsTheOrderBackToPlacedWithBackoff() {
+        CustomerOrder claimed = order("SHIPPED", OWNER);
+        claimed.setDispatchAttempts(2);
+        atomicUpdateReturns(claimed);
         when(async.postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class)))
-                .thenThrow(new RuntimeException("connection refused"));
+                .thenThrow(new ResourceAccessException("I/O error", new java.net.ConnectException("Connection refused")));
         try {
             service.ship(ORDER);
             fail("Expected ShippingUnavailableException");
@@ -213,7 +230,85 @@ public class UnitOrderStatusService {
         org.mockito.ArgumentCaptor<Update> update = org.mockito.ArgumentCaptor.forClass(Update.class);
         verify(mongo).updateFirst(query.capture(), update.capture(), eq(CustomerOrder.class));
         assertTrue(query.getValue().getQueryObject().toString(), query.getValue().getQueryObject().toString().contains("SHIPPED"));
-        assertTrue(update.getValue().getUpdateObject().toString(), update.getValue().getUpdateObject().toString().contains("PLACED"));
+        com.mongodb.DBObject set = (com.mongodb.DBObject) update.getValue().getUpdateObject().get("$set");
+        assertEquals("PLACED", set.get("status"));
+        assertEquals(3, set.get("dispatchAttempts"));
+        // third refusal: 60s * 2^2
+        assertEquals(Date.from(NOW.plusSeconds(240)), set.get("nextDispatchAt"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void anErrorStatusFromShippingIsADefiniteRefusal() throws Exception {
+        atomicUpdateReturns(order("SHIPPED", OWNER));
+        doReturn(failedFuture(new HttpServerErrorException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE)))
+                .when(async).postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class));
+        try {
+            service.ship(ORDER);
+            fail("Expected ShippingUnavailableException");
+        } catch (ShippingUnavailableException expected) {
+            // ok
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aTimeoutKeepsTheOrderShippedUnconfirmedAndNeverPutsItBack() throws Exception {
+        atomicUpdateReturns(order("SHIPPED", OWNER));
+        java.util.concurrent.Future<Shipment> slow = mock(java.util.concurrent.Future.class);
+        when(slow.get(anyLong(), any(java.util.concurrent.TimeUnit.class)))
+                .thenThrow(new java.util.concurrent.TimeoutException());
+        doReturn(slow).when(async).postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class));
+
+        CustomerOrder result = service.ship(ORDER);
+
+        assertEquals("SHIPPED", result.getStatus());
+        assertFalse(result.getShipmentConfirmed());
+        org.mockito.ArgumentCaptor<Update> update = org.mockito.ArgumentCaptor.forClass(Update.class);
+        verify(mongo).updateFirst(any(Query.class), update.capture(), eq(CustomerOrder.class));
+        String set = update.getValue().getUpdateObject().toString();
+        assertTrue(set, set.contains("shipmentConfirmed"));
+        assertFalse(set, set.contains("PLACED"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aReadTimeoutInsideTheHttpCallIsAlsoUncertain() {
+        atomicUpdateReturns(order("SHIPPED", OWNER));
+        when(async.postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class)))
+                .thenThrow(new ResourceAccessException("I/O error", new java.net.SocketTimeoutException("Read timed out")));
+
+        assertFalse(service.ship(ORDER).getShipmentConfirmed());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void failingToRecordAnAcceptedShipmentKeepsTheOrderShipped() {
+        atomicUpdateReturns(order("SHIPPED", OWNER));
+        shippingReplies(new Shipment("ship-1", OWNER));
+        when(mongo.updateFirst(any(Query.class), any(Update.class), eq(CustomerOrder.class)))
+                .thenThrow(new RuntimeException("db down"));
+
+        CustomerOrder result = service.ship(ORDER);
+
+        assertEquals("SHIPPED", result.getStatus());
+        assertFalse(result.getShipmentConfirmed());
+        verify(mongo, times(1)).updateFirst(any(Query.class), any(Update.class), eq(CustomerOrder.class));
+    }
+
+    @Test
+    public void retryDelayDoublesUpToThirtyMinutes() {
+        assertEquals(60, OrderStatusService.retryDelaySeconds(1));
+        assertEquals(120, OrderStatusService.retryDelaySeconds(2));
+        assertEquals(960, OrderStatusService.retryDelaySeconds(5));
+        assertEquals(1800, OrderStatusService.retryDelaySeconds(6));
+        assertEquals(1800, OrderStatusService.retryDelaySeconds(1000));
+    }
+
+    private static <T> java.util.concurrent.Future<T> failedFuture(Throwable cause) {
+        java.util.concurrent.CompletableFuture<T> future = new java.util.concurrent.CompletableFuture<>();
+        future.completeExceptionally(cause);
+        return future;
     }
 
     @Test

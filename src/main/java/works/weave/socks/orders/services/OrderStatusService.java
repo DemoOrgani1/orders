@@ -15,12 +15,19 @@ import works.weave.socks.orders.config.OrdersConfigurationProperties;
 import works.weave.socks.orders.entities.CustomerOrder;
 import works.weave.socks.orders.entities.Shipment;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutionException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
+import org.springframework.web.client.HttpStatusCodeException;
 import works.weave.socks.orders.repositories.CustomerOrderRepository;
 import works.weave.socks.orders.values.OrderStatus;
 
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
+import works.weave.socks.orders.entities.Item;
 
 /**
  * Order status changes. Each change is a single atomic findAndModify that only matches while the order is
@@ -81,10 +88,12 @@ public class OrderStatusService {
             throw conflict(existing.getStatus(), "cancelled");
         }
 
-        boolean restored = cancelled.getItems() != null
-                && stockService.release(new ArrayList<>(cancelled.getItems()));
+        // By reservation id when the order has one (exact, at most once); by items for older orders.
+        List<Item> items = cancelled.getItems() == null ? null : new ArrayList<>(cancelled.getItems());
+        boolean restored = (cancelled.getReservationId() != null || items != null)
+                && stockService.release(cancelled.getReservationId(), items);
         if (!restored) {
-            LOG.error("Order " + orderId + " cancelled but its stock was NOT restored; restore it by hand");
+            LOG.error("Order " + orderId + " cancelled but its stock was not restored yet; the stock reconciler will retry");
         }
         mongo.updateFirst(new Query(Criteria.where("id").is(orderId)), new Update().set("stockRestored", restored),
                 CustomerOrder.class);
@@ -92,13 +101,23 @@ public class OrderStatusService {
         return cancelled;
     }
 
+    /** First retry after a refused dispatch; doubles with each further refusal. */
+    static final long FIRST_RETRY_SECONDS = 60;
+    /** Longest wait between dispatch attempts. */
+    static final long MAX_RETRY_SECONDS = 30 * 60;
+
     /**
      * Dispatches a PLACED order: claims it atomically (PLACED -> SHIPPED, so it can no longer be cancelled and no
      * other dispatcher can take it), then hands the shipment to shipping. Used by the DispatchScheduler once the
      * cancellation window has passed, and by staff through the internal endpoint.
+     * <p>
+     * Only when shipping <b>definitely</b> did not take the shipment (connection refused, or it answered with an
+     * error status) does the order go back to PLACED, to be retried after a backoff. When it is unknown whether
+     * shipping took it (a timeout), or shipping took it but recording that failed, the order stays SHIPPED with
+     * shipmentConfirmed=false: it is never sent twice and can no longer be cancelled (its stock is with the
+     * shipment). Staff check those by hand; shipping keeps no record to reconcile against.
      *
-     * @throws ShippingUnavailableException shipping could not be reached; the order is put back to PLACED and will
-     *                                      be dispatched again later
+     * @throws ShippingUnavailableException shipping refused; the order is back to PLACED and will be retried later
      */
     public CustomerOrder ship(String orderId) {
         if (isBlank(orderId)) {
@@ -118,26 +137,87 @@ public class OrderStatusService {
             // Placed before shipments moved to dispatch: its shipment already went out at checkout. Don't send twice.
             return shipped;
         }
+        Shipment shipment;
         try {
-            Shipment shipment = asyncGetService.postResource(config.getShippingUri(),
+            shipment = asyncGetService.postResource(config.getShippingUri(),
                     new Shipment(shipped.getCustomerId()), new ParameterizedTypeReference<Shipment>() {
                     }).get(timeoutSeconds, TimeUnit.SECONDS);
-            mongo.updateFirst(new Query(Criteria.where("id").is(orderId)), new Update().set("shipment", shipment),
-                    CustomerOrder.class);
-            shipped.setShipment(shipment);
-            LOG.info("Dispatched order " + orderId + " to shipping: " + shipment);
-            return shipped;
         } catch (Exception e) {
-            // Undo the claim so the order is dispatched again later (and stays cancellable meanwhile). Only undo
-            // our own claim: still SHIPPED and still without a shipment.
-            mongo.updateFirst(new Query(Criteria.where("id").is(orderId).and("status").is(OrderStatus.SHIPPED)
-                            .and("shipment").is(null)),
-                    new Update().set("status", OrderStatus.PLACED), CustomerOrder.class);
-            LOG.warn("Could not hand order " + orderId + " to shipping; it stays Placed and will be retried", e);
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            throw new ShippingUnavailableException("The order could not be handed to shipping right now.", e);
+            if (definitelyRefused(e)) {
+                return backOff(shipped, e);
+            }
+            // Shipping may have the shipment: sending it again could ship twice. Keep it SHIPPED, unconfirmed.
+            LOG.error("UNCONFIRMED SHIPMENT: order " + orderId + " may or may not have reached shipping; it stays "
+                    + "Shipped and will not be sent again. Check it by hand.", e);
+            markUnconfirmed(orderId);
+            shipped.setShipmentConfirmed(false);
+            return shipped;
+        }
+        try {
+            mongo.updateFirst(new Query(Criteria.where("id").is(orderId)),
+                    new Update().set("shipment", shipment).set("shipmentConfirmed", true), CustomerOrder.class);
+        } catch (RuntimeException e) {
+            // Shipping has it; only our record failed. Never undo: it must not be sent (or cancelled) again.
+            LOG.error("Order " + orderId + " was handed to shipping (" + shipment + ") but that could not be "
+                    + "recorded; it stays Shipped", e);
+            shipped.setShipment(shipment);
+            shipped.setShipmentConfirmed(false);
+            return shipped;
+        }
+        shipped.setShipment(shipment);
+        shipped.setShipmentConfirmed(true);
+        LOG.info("Dispatched order " + orderId + " to shipping: " + shipment);
+        return shipped;
+    }
+
+    /** True only when shipping certainly did not take the shipment: it refused the connection or answered an error. */
+    static boolean definitelyRefused(Throwable e) {
+        Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+        if (cause instanceof HttpStatusCodeException) {
+            return true; // it answered, with an error
+        }
+        for (Throwable t = cause; t != null; t = t.getCause()) {
+            if (t instanceof ConnectException || t instanceof UnknownHostException
+                    || t instanceof NoRouteToHostException) {
+                return true; // the request never reached it
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    /** Undoes our claim (only while still SHIPPED without a shipment) and schedules the next attempt. */
+    private CustomerOrder backOff(CustomerOrder claimed, Exception e) {
+        int attempts = (claimed.getDispatchAttempts() == null ? 0 : claimed.getDispatchAttempts()) + 1;
+        long delay = retryDelaySeconds(attempts);
+        Date next = Date.from(clock.instant().plusSeconds(delay));
+        mongo.updateFirst(new Query(Criteria.where("id").is(claimed.getId()).and("status").is(OrderStatus.SHIPPED)
+                        .and("shipment").is(null)),
+                new Update().set("status", OrderStatus.PLACED).set("dispatchAttempts", attempts)
+                        .set("nextDispatchAt", next),
+                CustomerOrder.class);
+        LOG.warn("Shipping refused order " + claimed.getId() + " (attempt " + attempts + "); it stays Placed and "
+                + "will be retried after " + next, e);
+        throw new ShippingUnavailableException("The order could not be handed to shipping right now.", e);
+    }
+
+    /** 60s, 120s, 240s, ... capped at 30 minutes. */
+    static long retryDelaySeconds(int attempts) {
+        int doublings = Math.max(0, Math.min(attempts - 1, 20));
+        return Math.min(MAX_RETRY_SECONDS, FIRST_RETRY_SECONDS << doublings);
+    }
+
+    private void markUnconfirmed(String orderId) {
+        try {
+            mongo.updateFirst(new Query(Criteria.where("id").is(orderId)), new Update().set("shipmentConfirmed", false),
+                    CustomerOrder.class);
+        } catch (RuntimeException e) {
+            LOG.error("Could not record that order " + orderId + "'s shipment is unconfirmed", e);
         }
     }
 
