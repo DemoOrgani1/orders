@@ -266,6 +266,24 @@
                 },
                 "couponCode": {
                     "type": "string"
+                },
+                "premium": {
+                    "type": "boolean"
+                },
+                "memberDiscount": {
+                    "type": "number"
+                },
+                "shippingDiscount": {
+                    "type": "number"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "cancelledAt": {
+                    "type": "string"
+                },
+                "stockRestored": {
+                    "type": "boolean"
                 }
             },
             "required": [

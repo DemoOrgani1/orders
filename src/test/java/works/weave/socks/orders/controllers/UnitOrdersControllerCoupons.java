@@ -18,7 +18,13 @@ import works.weave.socks.orders.resources.CouponQuoteResponse;
 import works.weave.socks.orders.resources.NewOrderResource;
 import works.weave.socks.orders.services.AsyncGetService;
 import works.weave.socks.orders.services.CouponService;
+import works.weave.socks.orders.services.InvalidBasketException;
 import works.weave.socks.orders.services.InvalidCouponException;
+import works.weave.socks.orders.services.MembershipService;
+import works.weave.socks.orders.services.PricingService;
+import works.weave.socks.orders.services.OutOfStockException;
+import works.weave.socks.orders.services.StockService;
+import org.mockito.InOrder;
 import works.weave.socks.orders.values.DiscountType;
 import works.weave.socks.orders.values.PaymentRequest;
 import works.weave.socks.orders.values.PaymentResponse;
@@ -28,6 +34,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.Assert.*;
 import static org.mockito.AdditionalAnswers.returnsFirstArg;
@@ -50,7 +57,13 @@ public class UnitOrdersControllerCoupons {
     private AsyncGetService async;
     private CustomerOrderRepository orders;
     private CouponRepository coupons;
+    private MembershipService memberships;
+    private StockService stock;
     private OrdersController controller;
+
+    private void customerIsPremium() {
+        when(memberships.isPremium("57a98d98e4b00679b4a830af")).thenReturn(true);
+    }
 
     @Before
     @SuppressWarnings("unchecked")
@@ -82,9 +95,14 @@ public class UnitOrdersControllerCoupons {
         ReflectionTestUtils.setField(controller, "config", config);
         ReflectionTestUtils.setField(controller, "asyncGetService", async);
         ReflectionTestUtils.setField(controller, "customerOrderRepository", orders);
-        ReflectionTestUtils.setField(controller, "couponService",
-                new CouponService(coupons, Clock.fixed(Instant.parse("2026-06-01T12:00:00Z"), ZoneOffset.UTC)));
+        when(coupons.findByCode("BIGOFF"))
+                .thenReturn(new Coupon("BIGOFF", DiscountType.FIXED, 100f, 0f, null, true));
+        memberships = mock(MembershipService.class);
+        ReflectionTestUtils.setField(controller, "pricingService", new PricingService(memberships,
+                new CouponService(coupons, Clock.fixed(Instant.parse("2026-06-01T12:00:00Z"), ZoneOffset.UTC))));
         ReflectionTestUtils.setField(controller, "timeout", 5L);
+        stock = mock(StockService.class);
+        ReflectionTestUtils.setField(controller, "stockService", stock);
     }
 
     private static NewOrderResource order(String coupon) {
@@ -163,6 +181,204 @@ public class UnitOrdersControllerCoupons {
         assertEquals(2.00f, quote.discount, DELTA);
         assertEquals(4.99f, quote.shipping, DELTA);
         assertEquals(22.99f, quote.total, DELTA);
+    }
+
+    // ---- Premium membership ----
+
+    @Test
+    public void memberOrderGetsTenPercentOffAndFreeShipping() {
+        customerIsPremium();
+
+        CustomerOrder saved = controller.newOrder(order(null));
+
+        // $20.00 - $2.00, no shipping
+        assertEquals(18.00f, chargedAmount(), DELTA);
+        assertTrue(saved.isPremium());
+        assertEquals(20.00f, saved.getSubtotal(), DELTA);
+        assertEquals(2.00f, saved.getMemberDiscount(), DELTA);
+        assertEquals(0f, saved.getShipping(), DELTA);
+        assertEquals(4.99f, saved.getShippingDiscount(), DELTA);
+        assertEquals(18.00f, saved.getTotal(), DELTA);
+    }
+
+    @Test
+    public void memberCouponStacksOnTheReducedSubtotal() {
+        customerIsPremium();
+
+        CustomerOrder saved = controller.newOrder(order("save10"));
+
+        // 20.00 - 2.00 = 18.00, SAVE10 takes 1.80
+        assertEquals(16.20f, chargedAmount(), DELTA);
+        assertEquals(2.00f, saved.getMemberDiscount(), DELTA);
+        assertEquals(1.80f, saved.getDiscount(), DELTA);
+        assertEquals("SAVE10", saved.getCouponCode());
+    }
+
+    @Test
+    public void nonMemberOrderRecordsNoPremiumSavings() {
+        CustomerOrder saved = controller.newOrder(order(null));
+
+        assertFalse(saved.isPremium());
+        assertEquals(0f, saved.getMemberDiscount(), DELTA);
+        assertEquals(0f, saved.getShippingDiscount(), DELTA);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void zeroTotalSkipsPaymentButStillSavesTheOrder() {
+        customerIsPremium();
+
+        CustomerOrder saved = controller.newOrder(order("BIGOFF"));
+
+        assertEquals(0f, saved.getTotal(), DELTA);
+        verify(async, never()).postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
+        verify(orders).save(saved);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void checkoutDoesNotShipTheOrderIsPlacedUntilDispatch() {
+        CustomerOrder saved = controller.newOrder(order(null));
+
+        assertEquals("PLACED", saved.getStatus());
+        assertNull(saved.getShipment());
+        verify(async, never()).postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class));
+    }
+
+    @Test
+    public void memberCouponQuoteUsesTheReducedSubtotal() {
+        customerIsPremium();
+        CouponQuoteRequest request = new CouponQuoteRequest();
+        request.code = "SAVE10";
+        request.items = ITEMS;
+        request.customerId = "57a98d98e4b00679b4a830af";
+
+        CouponQuoteResponse quote = controller.quoteCoupon(request);
+
+        assertTrue(quote.premium);
+        assertEquals(2.00f, quote.memberDiscount, DELTA);
+        assertEquals(1.80f, quote.discount, DELTA);
+        assertEquals(0f, quote.shipping, DELTA);
+        assertEquals(16.20f, quote.total, DELTA);
+        assertEquals(8.79f, quote.savings, DELTA);
+    }
+
+    // ---- Stock ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void stockIsReservedBeforePaymentAndKeptWhenTheOrderIsPlaced() {
+        controller.newOrder(order(null));
+
+        InOrder inOrder = inOrder(stock, async);
+        inOrder.verify(stock).reserve(any(List.class));
+        inOrder.verify(async).postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
+        verify(stock, never()).release(any(List.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void outOfStockRefusesTheOrderWithoutChargingShippingOrSaving() {
+        doThrow(new OutOfStockException("Holy is out of stock.")).when(stock).reserve(any(List.class));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected OutOfStockException");
+        } catch (OutOfStockException expected) {
+            assertEquals("Holy is out of stock.", expected.getMessage());
+        }
+        verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
+        verify(orders, never()).save(any(CustomerOrder.class));
+        verify(stock, never()).release(any(List.class)); // nothing was reserved
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void declinedPaymentPutsTheStockBack() {
+        doReturn(new AsyncResult<>(new PaymentResponse(false, "Payment declined"))).when(async)
+                .postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected PaymentDeclinedException");
+        } catch (IllegalStateException expected) {
+            assertEquals("Payment declined", expected.getMessage());
+        }
+        verify(stock).release(any(List.class));
+        verify(orders, never()).save(any(CustomerOrder.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void failedSavePutsTheStockBack() {
+        when(orders.save(any(CustomerOrder.class))).thenThrow(new RuntimeException("db down"));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected the save failure");
+        } catch (RuntimeException expected) {
+            // ok
+        }
+        verify(stock).release(any(List.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void invalidCouponNeverReservesStock() {
+        try {
+            controller.newOrder(order("NOPE"));
+            fail("Expected InvalidCouponException");
+        } catch (InvalidCouponException expected) {
+            // ok
+        }
+        verify(stock, never()).reserve(any(List.class));
+    }
+
+    // ---- Invalid baskets never ship unpaid ----
+
+    @SuppressWarnings("unchecked")
+    private void basketIs(Item... items) throws Exception {
+        doReturn(new AsyncResult<>(Arrays.asList(items))).when(async)
+                .getDataList(eq(ITEMS), any(ParameterizedTypeReference.class));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertNothingChargedShippedOrSaved() {
+        verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
+        verify(orders, never()).save(any(CustomerOrder.class));
+    }
+
+    @Test
+    public void negativeQuantityBasketIsRefusedBeforePaymentAndShipping() throws Exception {
+        customerIsPremium();
+        // Holy ($99.99) plus 20 x -$7.99 would price to 0 and previously skipped payment.
+        basketIs(new Item(null, "holy", 1, 99.99f), new Item(null, "nerd-leg", -20, 7.99f));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected InvalidBasketException");
+        } catch (InvalidBasketException expected) {
+            // ok
+        }
+        assertNothingChargedShippedOrSaved();
+    }
+
+    @Test
+    public void emptyBasketIsRefusedBeforePaymentAndShipping() throws Exception {
+        customerIsPremium();
+        basketIs();
+        try {
+            controller.newOrder(order(null));
+            fail("Expected InvalidBasketException");
+        } catch (InvalidBasketException expected) {
+            assertEquals("Your basket is empty.", expected.getMessage());
+        }
+        assertNothingChargedShippedOrSaved();
+    }
+
+    @Test(expected = InvalidCouponException.class)
+    public void quoteRequiresACode() {
+        CouponQuoteRequest request = new CouponQuoteRequest();
+        request.code = "  ";
+        request.items = ITEMS;
+
+        controller.quoteCoupon(request);
     }
 
     @Test(expected = InvalidCouponException.class)

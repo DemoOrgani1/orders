@@ -16,6 +16,16 @@ public class OrdersConfigurationProperties {
         return new ServiceUri(new Hostname("shipping"), new Domain(domain), "/shipping").toUri();
     }
 
+    /** Catalogue stock reservation (internal), see catalogue POST /stock/reserve. */
+    public URI getStockReserveUri() {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/stock/reserve").toUri();
+    }
+
+    /** Catalogue stock release (internal), see catalogue POST /stock/release. */
+    public URI getStockReleaseUri() {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/stock/release").toUri();
+    }
+
     public void setDomain(String domain) {
         this.domain = domain;
     }

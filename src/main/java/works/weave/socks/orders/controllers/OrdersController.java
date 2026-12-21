@@ -18,14 +18,18 @@ import works.weave.socks.orders.resources.CouponQuoteRequest;
 import works.weave.socks.orders.resources.CouponQuoteResponse;
 import works.weave.socks.orders.resources.NewOrderResource;
 import works.weave.socks.orders.services.AsyncGetService;
-import works.weave.socks.orders.services.CouponService;
-import works.weave.socks.orders.values.CouponQuote;
+import works.weave.socks.orders.services.InvalidBasketException;
+import works.weave.socks.orders.services.InvalidCouponException;
+import works.weave.socks.orders.services.PricingService;
+import works.weave.socks.orders.services.StockService;
+import works.weave.socks.orders.services.OrderStatusService;
+import works.weave.socks.orders.resources.CancelOrderRequest;
+import works.weave.socks.orders.values.OrderStatus;
 import works.weave.socks.orders.values.PaymentRequest;
 import works.weave.socks.orders.values.PaymentResponse;
+import works.weave.socks.orders.values.Pricing;
 
 import java.io.IOException;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.Calendar;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
@@ -40,13 +44,17 @@ import java.util.regex.Pattern;
 public class OrdersController {
     private final Logger LOG = LoggerFactory.getLogger(getClass());
 
-    static final float SHIPPING = 4.99F;
-
     @Autowired
     private OrdersConfigurationProperties config;
 
     @Autowired
-    private CouponService couponService;
+    private PricingService pricingService;
+
+    @Autowired
+    private StockService stockService;
+
+    @Autowired
+    private OrderStatusService orderStatusService;
 
     @Autowired
     private AsyncGetService asyncGetService;
@@ -84,64 +92,114 @@ public class OrdersController {
             });
             LOG.debug("End of calls.");
 
-            // Price the order; an invalid coupon throws InvalidCouponException (406) before payment is attempted.
-            float subtotal = calculateSubtotal(itemsFuture.get(timeout, TimeUnit.SECONDS));
-            CouponQuote couponQuote = hasCoupon(item.coupon) ? couponService.quote(item.coupon, subtotal) : null;
-            float discount = couponQuote == null ? 0F : couponQuote.getDiscount();
-            float amount = calculateTotal(subtotal, discount);
-
-            // Call payment service to make sure they've paid
-            PaymentRequest paymentRequest = new PaymentRequest(
-                    addressFuture.get(timeout, TimeUnit.SECONDS).getContent(),
-                    cardFuture.get(timeout, TimeUnit.SECONDS).getContent(),
-                    customerFuture.get(timeout, TimeUnit.SECONDS).getContent(),
-                    amount);
-            LOG.info("Sending payment request: " + paymentRequest);
-            Future<PaymentResponse> paymentFuture = asyncGetService.postResource(
-                    config.getPaymentUri(),
-                    paymentRequest,
-                    new ParameterizedTypeReference<PaymentResponse>() {
-                    });
-            PaymentResponse paymentResponse = paymentFuture.get(timeout, TimeUnit.SECONDS);
-            LOG.info("Received payment response: " + paymentResponse);
-            if (paymentResponse == null) {
-                throw new PaymentDeclinedException("Unable to parse authorisation packet");
-            }
-            if (!paymentResponse.isAuthorised()) {
-                throw new PaymentDeclinedException(paymentResponse.getMessage());
-            }
-
-            // Ship
+            // Price the order (Premium 10% + free shipping, then any coupon). An invalid coupon throws
+            // InvalidCouponException (406) before payment is attempted.
             String customerId = parseId(customerFuture.get(timeout, TimeUnit.SECONDS).getId().getHref());
-            Future<Shipment> shipmentFuture = asyncGetService.postResource(config.getShippingUri(), new Shipment
-                    (customerId), new ParameterizedTypeReference<Shipment>() {
-            });
+            List<Item> items = itemsFuture.get(timeout, TimeUnit.SECONDS);
+            if (items == null || items.isEmpty()) {
+                // Otherwise a member's empty basket prices at 0 and would ship without payment.
+                throw new InvalidBasketException("Your basket is empty.");
+            }
+            Pricing pricing = pricingService.price(customerId, items, item.coupon);
+            float amount = pricing.getTotal();
 
+            // Take the stock before charging, all or nothing: an out-of-stock sock refuses the order (406, naming
+            // it) without charging. Everything after this point puts the stock back if it fails.
+            stockService.reserve(items);
+            boolean placed = false;
+            try {
+                CustomerOrder saved = payShipAndSave(customerId, items, pricing, amount,
+                        addressFuture, customerFuture, cardFuture);
+                placed = true;
+                return saved;
+            } finally {
+                if (!placed) {
+                    stockService.release(items);
+                }
+            }
+        } catch (TimeoutException e) {
+            throw new IllegalStateException("Unable to create order due to timeout from one of the services.", e);
+        } catch (InterruptedException | IOException | ExecutionException e) {
+            throw new IllegalStateException("Unable to create order due to unspecified IO error.", e);
+        }
+    }
+
+    private CustomerOrder payShipAndSave(String customerId, List<Item> items, Pricing pricing, float amount,
+                                         Future<Resource<Address>> addressFuture,
+                                         Future<Resource<Customer>> customerFuture,
+                                         Future<Resource<Card>> cardFuture)
+            throws InterruptedException, ExecutionException, TimeoutException {
+            if (amount > 0F) {
+                // Call payment service to make sure they've paid
+                PaymentRequest paymentRequest = new PaymentRequest(
+                        addressFuture.get(timeout, TimeUnit.SECONDS).getContent(),
+                        cardFuture.get(timeout, TimeUnit.SECONDS).getContent(),
+                        customerFuture.get(timeout, TimeUnit.SECONDS).getContent(),
+                        amount);
+                LOG.info("Sending payment request: " + paymentRequest);
+                Future<PaymentResponse> paymentFuture = asyncGetService.postResource(
+                        config.getPaymentUri(),
+                        paymentRequest,
+                        new ParameterizedTypeReference<PaymentResponse>() {
+                        });
+                PaymentResponse paymentResponse = paymentFuture.get(timeout, TimeUnit.SECONDS);
+                LOG.info("Received payment response: " + paymentResponse);
+                if (paymentResponse == null) {
+                    throw new PaymentDeclinedException("Unable to parse authorisation packet");
+                }
+                if (!paymentResponse.isAuthorised()) {
+                    throw new PaymentDeclinedException(paymentResponse.getMessage());
+                }
+            } else {
+                // Payment rejects amounts <= 0; nothing to charge (e.g. Premium + a coupon covering everything).
+                LOG.info("Order total is 0 for customer " + customerId + "; no payment taken");
+            }
+
+            // No shipment yet: it is handed to shipping at dispatch (OrderStatusService.ship), after the
+            // cancellation window, so a cancelled order is never sent to shipping.
             CustomerOrder order = new CustomerOrder(
                     null,
                     customerId,
                     customerFuture.get(timeout, TimeUnit.SECONDS).getContent(),
                     addressFuture.get(timeout, TimeUnit.SECONDS).getContent(),
                     cardFuture.get(timeout, TimeUnit.SECONDS).getContent(),
-                    itemsFuture.get(timeout, TimeUnit.SECONDS),
-                    shipmentFuture.get(timeout, TimeUnit.SECONDS),
+                    items,
+                    null,
                     Calendar.getInstance().getTime(),
                     amount);
-            order.setSubtotal(roundToCents(subtotal));
-            order.setShipping(SHIPPING);
-            order.setDiscount(discount);
-            order.setCouponCode(couponQuote == null ? null : couponQuote.getCode());
+            order.setSubtotal(pricing.getSubtotal());
+            order.setShipping(pricing.getShipping());
+            order.setDiscount(pricing.getDiscount());
+            order.setCouponCode(pricing.getCouponCode());
+            order.setPremium(pricing.isPremium());
+            order.setMemberDiscount(pricing.getMemberDiscount());
+            order.setShippingDiscount(pricing.getShippingDiscount());
+            order.setStatus(OrderStatus.PLACED);
             LOG.debug("Received data: " + order.toString());
 
             CustomerOrder savedOrder = customerOrderRepository.save(order);
             LOG.debug("Saved order: " + savedOrder);
 
             return savedOrder;
-        } catch (TimeoutException e) {
-            throw new IllegalStateException("Unable to create order due to timeout from one of the services.", e);
-        } catch (InterruptedException | IOException | ExecutionException e) {
-            throw new IllegalStateException("Unable to create order due to unspecified IO error.", e);
-        }
+    }
+
+    /**
+     * The shopper cancels their own order while it is still PLACED; its stock goes back to the catalogue.
+     * 404 if the order doesn't exist or isn't theirs; 409 if it already shipped or was already cancelled.
+     */
+    @RequestMapping(path = "/orders/{id}/cancel", consumes = MediaType.APPLICATION_JSON_VALUE, method = RequestMethod.POST)
+    public
+    @ResponseBody
+    CustomerOrder cancelOrder(@PathVariable("id") String id, @RequestBody CancelOrderRequest request) {
+        return orderStatusService.cancel(id, request == null ? null : request.customerId);
+    }
+
+    /** Internal (staff/tests): marks a PLACED order as shipped, after which it can no longer be cancelled. */
+    @RequestMapping(path = "/orders/{id}/ship", method = RequestMethod.POST)
+    public
+    @ResponseBody
+    CustomerOrder shipOrder(@PathVariable("id") String id) {
+        return orderStatusService.ship(id);
     }
 
     private String parseId(String href) {
@@ -171,8 +229,9 @@ public class OrdersController {
 //    }
 
     /**
-     * Previews a coupon against the items in a cart. Uses the same arithmetic as {@link #newOrder}, so the
-     * preview matches what will be charged. An invalid coupon returns 406 with the reason in "message".
+     * Previews a coupon against the items in a cart, for the given customer (optional: Premium members get
+     * their 10% first and the coupon applies to the rest). Same arithmetic as {@link #newOrder}.
+     * An invalid coupon returns 406 with the reason in "message".
      */
     @RequestMapping(path = "/coupons/quote", consumes = MediaType.APPLICATION_JSON_VALUE, method = RequestMethod.POST)
     public
@@ -181,48 +240,33 @@ public class OrdersController {
         if (request.items == null) {
             throw new InvalidOrderException("Coupon quote requires items.");
         }
+        if (request.code == null || request.code.trim().isEmpty()) {
+            throw new InvalidCouponException("Please enter a coupon code.");
+        }
         try {
             List<Item> items = asyncGetService.getDataList(request.items, new
                     ParameterizedTypeReference<List<Item>>() {
             }).get(timeout, TimeUnit.SECONDS);
-            float subtotal = calculateSubtotal(items);
-            CouponQuote quote = couponService.quote(request.code, subtotal);
+            Pricing pricing = pricingService.price(request.customerId, items, request.code);
 
             CouponQuoteResponse response = new CouponQuoteResponse();
-            response.code = quote.getCode();
-            response.type = quote.getType();
-            response.value = quote.getValue();
-            response.subtotal = quote.getSubtotal();
-            response.discount = quote.getDiscount();
-            response.shipping = SHIPPING;
-            response.total = calculateTotal(subtotal, quote.getDiscount());
+            response.code = pricing.getCouponCode();
+            response.type = pricing.getCouponType();
+            response.value = pricing.getCouponValue();
+            response.subtotal = pricing.getSubtotal();
+            response.discount = pricing.getDiscount();
+            response.shipping = pricing.getShipping();
+            response.total = pricing.getTotal();
+            response.premium = pricing.isPremium();
+            response.memberDiscount = pricing.getMemberDiscount();
+            response.shippingDiscount = pricing.getShippingDiscount();
+            response.savings = pricing.getSavings();
             return response;
         } catch (TimeoutException e) {
             throw new IllegalStateException("Unable to quote coupon due to timeout from the carts service.", e);
         } catch (InterruptedException | IOException | ExecutionException e) {
             throw new IllegalStateException("Unable to quote coupon due to unspecified IO error.", e);
         }
-    }
-
-    private static boolean hasCoupon(String code) {
-        return code != null && !code.trim().isEmpty();
-    }
-
-    private static float calculateSubtotal(List<Item> items) {
-        return (float) items.stream().mapToDouble(i -> i.getQuantity() * i.getUnitPrice()).sum();
-    }
-
-    /** total = subtotal - discount + shipping, each rounded to cents. */
-    static float calculateTotal(float subtotal, float discount) {
-        return money(subtotal).subtract(money(discount)).add(money(SHIPPING)).floatValue();
-    }
-
-    private static float roundToCents(float amount) {
-        return money(amount).floatValue();
-    }
-
-    private static BigDecimal money(float amount) {
-        return new BigDecimal(Float.toString(amount)).setScale(2, RoundingMode.HALF_UP);
     }
 
     @ResponseStatus(value = HttpStatus.NOT_ACCEPTABLE)

@@ -9,6 +9,8 @@ import java.net.URI;
  */
 public class CouponQuoteRequest {
     public String code;
+    /** Optional: when the customer is a Premium member the coupon applies after the member discount. */
+    public String customerId;
     @URL
     public URI items;
 }

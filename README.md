@@ -31,7 +31,7 @@ Checkout the API Spec [here](http://microservices-demo.github.io/api/index?url=h
 
 Coupons give a `FIXED` amount or a `PERCENTAGE` off the item subtotal (never shipping), one per order.
 A coupon can have an optional `expiresAt` date (null = never expires), an optional `minimumOrderValue`
-(compared with the item subtotal) and an `active` flag. Codes are stored upper-case and matched
+(compared with the item subtotal, after the Premium discount for members) and an `active` flag. Codes are stored upper-case and matched
 case-insensitively at checkout. Two demo coupons are seeded when the collection is empty:
 `SAVE10` (10% off) and `FIVEOFF` ($5 off orders of $25 or more).
 
@@ -56,6 +56,65 @@ curl -XPOST -H 'Content-type: application/json' http://localhost:8082/coupons/qu
 
 To use a coupon on an order, add `"coupon": "SAVE10"` to the `POST /orders` body. Orders then record
 `subtotal`, `shipping`, `discount`, `couponCode` and the charged `total`.
+
+## Premium membership
+
+Premium members get 10% off the item subtotal and free shipping. Membership is free, stored here keyed by
+customer id, and lasts until cancelled. Pricing order: member 10% first, then any coupon on the reduced
+subtotal (its minimum is checked against that), shipping 0 for members. If the total comes to 0 no payment is
+taken. Orders also record `premium`, `memberDiscount` and `shippingDiscount`.
+
+Internal endpoints (the front-end only calls them for the logged-in customer):
+
+```
+curl http://localhost:8082/memberships/<customerId>             # status, premiumSavings, totalSavings, memberOrders
+curl -XPUT http://localhost:8082/memberships/<customerId>       # join (idempotent)
+curl -XDELETE http://localhost:8082/memberships/<customerId>    # cancel (idempotent)
+
+# basket price preview (same arithmetic as checkout); coupon optional, 406 if it can't be used
+curl -XPOST -H 'Content-type: application/json' http://localhost:8082/pricing/quote \
+  -d '{"customerId": "<customerId>", "items": "http://carts/carts/<customerId>/items", "coupon": "SAVE10"}'
+```
+
+`POST /coupons/quote` also accepts an optional `customerId` so member previews use the reduced subtotal.
+
+Baskets are validated before pricing: an item with a quantity below 1 or a negative price is refused with
+406 (`InvalidBasketException`) by `/pricing/quote`, `/coupons/quote` and `POST /orders`, and `POST /orders`
+also refuses an empty basket. This matters because a total of 0 skips payment.
+
+## Stock and order status
+
+Stock lives in the catalogue (`sock.count`). Placing an order prices the basket, then **reserves the stock for
+every line all-or-nothing** (`POST catalogue/stock/reserve`) before taking payment. An out-of-stock sock refuses
+the order with 406 naming it (e.g. "Holy is out of stock.") and nothing is charged; if payment is declined or a
+later step fails the stock is released again. If the catalogue can't be reached the order is refused with 503.
+
+Orders now have a `status`: `PLACED` → `SHIPPED`, or `PLACED` → `CANCELLED`. Orders saved before statuses
+existed have none and count as shipped. Each change is atomic, so stock can't be restored twice.
+
+```
+# shopper cancels their own PLACED order; stock goes back (404 if not theirs, 409 if shipped/cancelled)
+curl -XPOST -H 'Content-type: application/json' http://localhost:8082/orders/<orderId>/cancel -d '{"customerId": "<customerId>"}'
+# internal: mark a PLACED order as shipped (it can then no longer be cancelled)
+curl -XPOST http://localhost:8082/orders/<orderId>/ship
+```
+
+### Dispatch
+
+Checkout does **not** contact shipping. An order is handed to shipping when it is dispatched, which happens
+automatically once it has been Placed for the cancellation window (`DISPATCH_WINDOW_SECONDS`, default 1800 =
+30 minutes; checked every `DISPATCH_INTERVAL_MS`, default 60000), or earlier through `POST /orders/<id>/ship`.
+Dispatch claims the order atomically (Placed → Shipped, so it can no longer be cancelled and only one instance
+ships it), then sends the shipment; if shipping can't be reached the order goes back to Placed and is retried.
+A cancelled order is therefore never sent to shipping. Orders placed before this change already had their
+shipment sent at checkout and are not sent again.
+
+Cancelled orders record `cancelledAt` and `stockRestored`, and don't count towards Premium savings. The payment
+service has no refunds, so cancelling does not refund the payment.
+
+These coupon, pricing, membership, stock and status endpoints are documented here rather than in `api-spec/orders.json`:
+that spec drives the Dredd contract test, which resets the database for every request and has no coupon or
+membership fixtures.
 
 # Push
 `GROUP=weaveworksdemos COMMIT=test ./scripts/push.sh`

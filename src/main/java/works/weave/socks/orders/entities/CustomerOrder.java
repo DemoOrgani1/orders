@@ -49,6 +49,24 @@ public class CustomerOrder {
     /** Upper-case coupon code used on this order, or null. */
     private String couponCode;
 
+    /** Whether the customer was a Premium member when the order was placed. False on older orders. */
+    private boolean premium;
+
+    /** Premium 10% off the subtotal; 0 for non-members and older orders. */
+    private float memberDiscount;
+
+    /** Shipping waived by Premium (4.99 for members); 0 otherwise. */
+    private float shippingDiscount;
+
+    /** PLACED, SHIPPED or CANCELLED (see OrderStatus); null on orders saved before statuses existed. */
+    private String status;
+
+    /** When the shopper cancelled; null otherwise. */
+    private Date cancelledAt;
+
+    /** For cancelled orders: whether the stock was put back in the catalogue. Null otherwise. */
+    private Boolean stockRestored;
+
     public CustomerOrder() {
     }
 
@@ -79,6 +97,12 @@ public class CustomerOrder {
                 ", shipping=" + shipping +
                 ", discount=" + discount +
                 ", couponCode='" + couponCode + '\'' +
+                ", premium=" + premium +
+                ", memberDiscount=" + memberDiscount +
+                ", shippingDiscount=" + shippingDiscount +
+                ", status='" + status + '\'' +
+                ", cancelledAt=" + cancelledAt +
+                ", stockRestored=" + stockRestored +
                 ", total=" + total +
                 '}';
     }
@@ -191,5 +215,53 @@ public class CustomerOrder {
 
     public void setCouponCode(String couponCode) {
         this.couponCode = couponCode;
+    }
+
+    public boolean isPremium() {
+        return premium;
+    }
+
+    public void setPremium(boolean premium) {
+        this.premium = premium;
+    }
+
+    public float getMemberDiscount() {
+        return memberDiscount;
+    }
+
+    public void setMemberDiscount(float memberDiscount) {
+        this.memberDiscount = memberDiscount;
+    }
+
+    public float getShippingDiscount() {
+        return shippingDiscount;
+    }
+
+    public void setShippingDiscount(float shippingDiscount) {
+        this.shippingDiscount = shippingDiscount;
+    }
+
+    public String getStatus() {
+        return status;
+    }
+
+    public void setStatus(String status) {
+        this.status = status;
+    }
+
+    public Date getCancelledAt() {
+        return cancelledAt;
+    }
+
+    public void setCancelledAt(Date cancelledAt) {
+        this.cancelledAt = cancelledAt;
+    }
+
+    public Boolean getStockRestored() {
+        return stockRestored;
+    }
+
+    public void setStockRestored(Boolean stockRestored) {
+        this.stockRestored = stockRestored;
     }
 }

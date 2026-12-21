@@ -8,13 +8,14 @@ import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.index.Index;
 import org.springframework.stereotype.Component;
 import works.weave.socks.orders.entities.Coupon;
+import works.weave.socks.orders.entities.Membership;
 import works.weave.socks.orders.repositories.CouponRepository;
 import works.weave.socks.orders.values.DiscountType;
 
 /**
- * After startup: ensures the unique index on coupon codes, then seeds two demo coupons when the
- * collection is empty: SAVE10 (10% off, no minimum) and FIVEOFF ($5 off orders of $25 or more).
- * Failures are logged, never fatal, so the service starts even if the database is not ready yet.
+ * After startup: ensures the unique indexes (coupon codes, one membership per customer), then seeds two
+ * demo coupons when the collection is empty: SAVE10 (10% off, no minimum) and FIVEOFF ($5 off orders of
+ * $25 or more). Failures are logged, never fatal, so the service starts even if the database is not ready.
  */
 @Component
 public class CouponSeeder implements CommandLineRunner {
@@ -30,6 +31,12 @@ public class CouponSeeder implements CommandLineRunner {
 
     @Override
     public void run(String... args) {
+        try {
+            mongoOperations.indexOps(Membership.class).ensureIndex(
+                    new Index().on("customerId", Sort.Direction.ASC).unique().named("membership_customer_unique"));
+        } catch (RuntimeException e) {
+            LOG.warn("Could not ensure the membership index; will not retry until restart", e);
+        }
         try {
             mongoOperations.indexOps(Coupon.class).ensureIndex(
                     new Index().on("code", Sort.Direction.ASC).unique().named("coupon_code_unique"));
