@@ -13,4 +13,8 @@ public class PricingQuoteRequest {
     @URL
     public URI items;
     public String coupon;
+    /** USD (default), EUR, GBP or INR. */
+    public String currency;
+    /** Optional: at most this many loyalty points to spend (capped at the balance and the items). Not negative. */
+    public Long points;
 }

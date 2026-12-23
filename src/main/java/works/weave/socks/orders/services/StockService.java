@@ -6,7 +6,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -39,6 +42,14 @@ public class StockService {
     public StockService(OrdersConfigurationProperties config, RestTemplate restTemplate) {
         this.config = config;
         this.restTemplate = restTemplate;
+    }
+
+    /** The internal token (INTERNAL_TOKEN) sent to the catalogue's restock; none when blank. */
+    private String internalToken;
+
+    @Value("${orders.internal-token:}")
+    public void setInternalToken(String internalToken) {
+        this.internalToken = internalToken;
     }
 
     private static RestTemplate restTemplateWithTimeout(long timeoutSeconds) {
@@ -118,6 +129,35 @@ public class StockService {
             return true;
         } catch (RestClientException e) {
             LOG.error("STOCK NOT RESTORED, release failed for " + body, e);
+            return false;
+        }
+    }
+
+    /**
+     * Puts returned socks back into stock, once per restock id (the return id): a retry after a timeout restocks
+     * nothing more. Best-effort: never throws.
+     *
+     * @return true if the catalogue confirmed it
+     */
+    public boolean restock(String restockId, List<Item> items) {
+        Map<String, Object> body;
+        try {
+            body = request(null, items);
+        } catch (RuntimeException e) {
+            LOG.warn("Nothing to restock for " + restockId + ": " + items, e);
+            return false;
+        }
+        body.put("restockId", restockId);
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        if (internalToken != null && !internalToken.trim().isEmpty()) {
+            headers.set(InternalAuth.HEADER, internalToken.trim());
+        }
+        try {
+            restTemplate.postForEntity(config.getStockRestockUri(), new HttpEntity<>(body, headers), String.class);
+            return true;
+        } catch (RestClientException e) {
+            LOG.error("RETURNED STOCK NOT RESTOCKED yet for " + body, e);
             return false;
         }
     }

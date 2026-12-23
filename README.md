@@ -89,15 +89,53 @@ every line all-or-nothing** (`POST catalogue/stock/reserve`) before taking payme
 the order with 406 naming it (e.g. "Holy is out of stock.") and nothing is charged; if payment is declined or a
 later step fails the stock is released again. If the catalogue can't be reached the order is refused with 503.
 
-Orders now have a `status`: `PLACED` → `SHIPPED`, or `PLACED` → `CANCELLED`. Orders saved before statuses
-existed have none and count as shipped. Each change is atomic, so stock can't be restored twice.
+#### Order status
 
 ```
-# shopper cancels their own PLACED order; stock goes back (404 if not theirs, 409 if shipped/cancelled)
-curl -XPOST -H 'Content-type: application/json' http://localhost:8082/orders/<orderId>/cancel -d '{"customerId": "<customerId>"}'
-# internal: mark a PLACED order as shipped (it can then no longer be cancelled)
-curl -XPOST http://localhost:8082/orders/<orderId>/ship
+PENDING ──► CONFIRMED ──► SHIPPED ──► DELIVERED
+   │            │
+   ▼            ▼
+CANCELLED    CANCELLED
 ```
+
+| Status | Meaning | Set by | Timestamp |
+|---|---|---|---|
+| `PENDING` | Checkout is reserving stock and taking payment | checkout, before stock or payment | `date` |
+| `CONFIRMED` | Paid and saved; the shopper can still cancel | checkout, once paid | `confirmedAt` |
+| `SHIPPED` | Handed to shipping | dispatch | `shippedAt` |
+| `DELIVERED` | Arrived (staff, or estimated N days after shipping) | `POST /orders/<id>/deliver`, DeliveryScheduler | `deliveredAt` |
+| `CANCELLED` | By the shopper while Confirmed, or because checkout failed | cancel, checkout, PendingOrderSweeper | `cancelledAt`, `cancelReason` |
+
+Each change is a single atomic update that only matches the status it moves from, so nothing (stock, refunds,
+points, shipments) happens twice.
+
+**Checkout** saves the order `PENDING` as soon as the customer and basket are known, then prices it, reserves
+stock, spends points and takes payment, and finally makes it `CONFIRMED` in one update. If any step fails, the
+order becomes `CANCELLED` with a `cancelReason` the shopper sees ("Payment declined", "Holy is out of stock.", the
+coupon's message, "Not enough loyalty points", "A service was unavailable") and `refundStatus: NOT_REQUIRED`
+(nothing was charged). The HTTP answer to checkout is unchanged (406, 503, …). A `PENDING` order carries no
+`reservationId` or points, so until it is confirmed the stock and loyalty reconcilers treat it like a checkout
+that never saved an order. A checkout that crashes leaves its order `PENDING`; the **pending order sweeper** cancels
+those as "Checkout interrupted" after `STOCK_PENDING_TIMEOUT_SECONDS` (default 300).
+
+**Migration.** At every start, orders stored as `PLACED` (the previous lifecycle) become `CONFIRMED` with
+`confirmedAt` = their order date, and orders without a status (saved before statuses, shipped at checkout) become
+`SHIPPED`. It only matches the old values, so running it again, or on several instances, changes nothing. Restart
+orders once after a rolling deploy so any `PLACED` order written by an old instance is migrated.
+
+```
+# shopper cancels their own CONFIRMED order; stock goes back (404 if not theirs, 409 if pending/shipped/cancelled)
+curl -XPOST -H 'Content-type: application/json' http://localhost:8082/orders/<orderId>/cancel -d '{"customerId": "<customerId>"}'
+# internal: dispatch a CONFIRMED order now (it can then no longer be cancelled)
+curl -XPOST http://localhost:8082/orders/<orderId>/ship
+# internal: mark a SHIPPED order delivered (409 if not shipped, already delivered or cancelled)
+curl -XPOST http://localhost:8082/orders/<orderId>/deliver
+```
+
+**Rollback.** The previous release only knows `PLACED`, `SHIPPED` and `CANCELLED`. Before deploying it, run
+`db.customerOrder.updateMany({status: {$in: ["CONFIRMED", "PENDING"]}}, {$set: {status: "PLACED"}})` and
+`db.customerOrder.updateMany({status: "DELIVERED"}, {$set: {status: "SHIPPED"}})`. Failed-checkout orders can stay
+`CANCELLED` (refund `NOT_REQUIRED`).
 
 #### Stock is never lost
 
@@ -117,13 +155,13 @@ Cancelling releases by `reservationId`; orders placed before reservation ids rel
 ### Dispatch
 
 Checkout does **not** contact shipping. An order is handed to shipping when it is dispatched, which happens
-automatically once it has been Placed for the cancellation window (`DISPATCH_WINDOW_SECONDS`, default 1800 =
+automatically once it has been Confirmed for the cancellation window (`DISPATCH_WINDOW_SECONDS`, default 1800 =
 30 minutes; checked every `DISPATCH_INTERVAL_MS`, default 60000), or earlier through `POST /orders/<id>/ship`.
-Dispatch claims the order atomically (Placed → Shipped, so it can no longer be cancelled and only one instance
-ships it), then sends the shipment.
+Dispatch claims the order atomically (Confirmed → Shipped, recording `shippedAt`, so it can no longer be cancelled
+and only one instance ships it), then sends the shipment.
 
 - If shipping **definitely** refused (connection refused, or it answered with an error status) the order goes back
-  to Placed and is retried with exponential backoff (`dispatchAttempts`, `nextDispatchAt`: 1, 2, 4 … minutes,
+  to Confirmed and is retried with exponential backoff (`dispatchAttempts`, `nextDispatchAt`: 1, 2, 4 … minutes,
   at most 30), so one failing order can't hold up the others.
 - If it is **unknown** whether shipping took it (a timeout), or shipping took it but recording that failed, the
   order stays Shipped with `shipmentConfirmed: false` and an `UNCONFIRMED SHIPMENT` log line. It is never sent
@@ -136,8 +174,49 @@ dispatch.
 A cancelled order is therefore never sent to shipping. Orders placed before this change already had their
 shipment sent at checkout and are not sent again.
 
-Cancelled orders record `cancelledAt` and `stockRestored`, and don't count towards Premium savings. The payment
-service has no refunds, so cancelling does not refund the payment.
+Cancelled orders record `cancelledAt`, `cancelReason` and `stockRestored`. Neither cancelled nor pending orders
+count towards Premium savings.
+
+### Delivery
+
+Shipping keeps no delivery record, so delivery is marked two ways: staff call `POST /orders/<id>/deliver`, and the
+**delivery scheduler** marks a Shipped order Delivered `DELIVERY_AFTER_DAYS` after `shippedAt` (default 3; orders
+shipped before `shippedAt` existed are timed from their order date), checking every `DELIVERY_INTERVAL_MS` (default
+60000). Orders with `shipmentConfirmed: false` are left for staff. `DELIVERY_AFTER_DAYS=0` turns the scheduler off.
+
+#### Currencies
+
+Orders are priced, charged and recorded in USD, EUR, GBP or INR (`currency` on checkout, `/pricing/quote` and
+`/coupons/quote`; default USD; anything else is 400). Prices are stored in USD and converted with fixed rates
+(`CURRENCY_RATE_EUR`, `CURRENCY_RATE_GBP`, `CURRENCY_RATE_INR`, units per USD, defaults 0.92 / 0.79 / 83.00, at
+most 6 decimals) by one rule: each **unit price** is `round(usd × rate, 2)` half up, and everything else is
+worked out from those: subtotal, Premium 10%, coupons (fixed amounts and minimums converted the same way), shipping
+(`round(4.99 × rate, 2)`), total. The order records `currency`, `exchangeRate` and its items at the converted
+prices; payment gets `{amount, currency, exchangeRate}`, refunds are in the order's currency. Older orders have no
+currency and are USD.
+
+```
+curl http://localhost:8082/currencies     # {"default":"USD","currencies":[{"code":"EUR","symbol":"€","rate":"0.92"},...]}
+curl http://localhost:8082/currency-preferences/<customerId>                     # {"currency":"USD"}
+curl -XPUT -H 'Content-type: application/json' http://localhost:8082/currency-preferences/<customerId> -d '{"currency":"EUR"}'
+curl 'http://localhost:8082/memberships/<customerId>?currency=EUR'                # savings in EUR
+```
+
+Premium savings are reported in the requested currency: each order's savings are taken back to USD with that
+order's own rate, then converted once.
+
+#### Refunds
+
+Cancelling an order refunds its items through payment (`POST payment/paymentRefund`); shipping is kept.
+`refundAmount` = amount charged − shipping charged (Premium orders had free shipping, so they get everything
+back). The refund id is the order id, and payment pays an id at most once, so retries are safe.
+
+- `refundStatus`: `REFUNDED` (with `refundedAt`) once payment confirms; `PENDING` while it hasn't yet;
+  `NOT_REQUIRED` when the items cost nothing. Null on orders cancelled before refunds existed.
+- If payment is down or slow the cancellation still succeeds (stock restored); the refund stays `PENDING` and is
+  retried every `REFUND_RETRY_INTERVAL_MS` (default 60000) with backoff per order (`refundAttempts`,
+  `nextRefundAt`: 1, 2, 4 … minutes, at most 30). Each attempt claims the order atomically, so only one orders
+  instance pays it.
 
 These coupon, pricing, membership, stock and status endpoints are documented here rather than in `api-spec/orders.json`:
 that spec drives the Dredd contract test, which resets the database for every request and has no coupon or

@@ -19,7 +19,7 @@ import java.util.List;
 
 /**
  * Dispatches orders once their cancellation window has passed: every orders.dispatch.interval-ms it hands each
- * PLACED order older than orders.dispatch.window-seconds to shipping (via OrderStatusService.ship). Safe with
+ * CONFIRMED order older than orders.dispatch.window-seconds to shipping (via OrderStatusService.ship). Safe with
  * several orders instances: each order is claimed atomically, so only one of them ships it.
  */
 @Component
@@ -59,14 +59,14 @@ public class DispatchScheduler {
     }
 
     /**
-     * Dispatches PLACED orders placed before now - window, oldest first, skipping orders whose last attempt was
+     * Dispatches CONFIRMED orders placed before now - window, oldest first, skipping orders whose last attempt was
      * refused until their backoff (nextDispatchAt) has passed, so a failing order can't hold up the rest.
      * Returns how many were dispatched.
      */
     public int dispatchDueOrders() {
         Date now = Date.from(clock.instant());
         Date cutoff = Date.from(clock.instant().minusSeconds(windowSeconds));
-        Query due = new Query(Criteria.where("status").is(OrderStatus.PLACED).and("date").lte(cutoff)
+        Query due = new Query(Criteria.where("status").is(OrderStatus.CONFIRMED).and("date").lte(cutoff)
                 .orOperator(Criteria.where("nextDispatchAt").is(null), Criteria.where("nextDispatchAt").lte(now)))
                 .with(new Sort(Sort.Direction.ASC, "date"))
                 .limit(BATCH);
@@ -79,7 +79,7 @@ public class DispatchScheduler {
             } catch (OrderStatusConflictException | OrderNotFoundException e) {
                 // cancelled (or dispatched by another instance) since we looked: nothing to do
             } catch (RuntimeException e) {
-                // ShippingUnavailableException etc.: the order stays Placed and is retried next run
+                // ShippingUnavailableException etc.: the order stays Confirmed and is retried next run
                 LOG.warn("Could not dispatch order " + order.getId() + ": " + e.getMessage());
             }
         }

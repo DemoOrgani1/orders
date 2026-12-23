@@ -38,6 +38,15 @@ public class CouponService {
      * @throws InvalidCouponException with a shopper-readable reason when the coupon cannot be used
      */
     public CouponQuote quote(String rawCode, float itemSubtotal) {
+        return quote(rawCode, itemSubtotal, BigDecimal.ONE, "$");
+    }
+
+    /**
+     * As {@link #quote(String, float)} for a subtotal in another currency: the coupon's fixed amount and minimum
+     * (defined in USD) are converted at {@code rate} (units per USD) with the same rounding as prices, and the
+     * minimum is named with {@code symbol}.
+     */
+    public CouponQuote quote(String rawCode, float itemSubtotal, BigDecimal rate, String symbol) {
         String code = Coupon.normaliseCode(rawCode);
         if (code == null || code.isEmpty()) {
             throw new InvalidCouponException("Please enter a coupon code.");
@@ -53,9 +62,9 @@ public class CouponService {
         }
 
         BigDecimal subtotal = money(itemSubtotal);
-        BigDecimal minimum = money(coupon.getMinimumOrderValue());
+        BigDecimal minimum = convert(money(coupon.getMinimumOrderValue()), rate);
         if (subtotal.compareTo(minimum) < 0) {
-            throw new InvalidCouponException("This coupon requires a minimum order of $" + minimum
+            throw new InvalidCouponException("This coupon requires a minimum order of " + symbol + minimum
                     .toPlainString() + ".");
         }
 
@@ -64,13 +73,18 @@ public class CouponService {
         if (coupon.getType() == DiscountType.PERCENTAGE) {
             discount = subtotal.multiply(value).divide(HUNDRED, 2, RoundingMode.HALF_UP);
         } else {
-            discount = value.setScale(2, RoundingMode.HALF_UP);
+            discount = convert(value.setScale(2, RoundingMode.HALF_UP), rate);
         }
         // Never discount below zero and never discount a negative amount.
         discount = discount.min(subtotal).max(BigDecimal.ZERO.setScale(2));
 
         return new CouponQuote(code, coupon.getType(), coupon.getValue(), subtotal.floatValue(),
                 discount.floatValue());
+    }
+
+    /** A USD amount in units of the currency, same rule as CurrencyService.convert. */
+    private static BigDecimal convert(BigDecimal usd, BigDecimal rate) {
+        return usd.multiply(rate).setScale(2, RoundingMode.HALF_UP);
     }
 
     /** Rounds a float amount to cents, avoiding binary-float noise such as 24.999998. */

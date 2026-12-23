@@ -9,6 +9,10 @@ public class PaymentRequest {
     private Card card;
     private Customer customer;
     private float amount;
+    /** Currency of amount (USD, EUR, GBP, INR). */
+    private String currency = "USD";
+    /** Units of currency per US dollar, so payment can apply its USD limit. */
+    private float exchangeRate = 1F;
 
     // For jackson
     public PaymentRequest() {
@@ -19,6 +23,29 @@ public class PaymentRequest {
         this.customer = customer;
         this.card = card;
         this.amount = amount;
+    }
+
+    public PaymentRequest(Address address, Card card, Customer customer, float amount, String currency,
+                          float exchangeRate) {
+        this(address, card, customer, amount);
+        this.currency = currency;
+        this.exchangeRate = exchangeRate;
+    }
+
+    public String getCurrency() {
+        return currency;
+    }
+
+    public void setCurrency(String currency) {
+        this.currency = currency;
+    }
+
+    public float getExchangeRate() {
+        return exchangeRate;
+    }
+
+    public void setExchangeRate(float exchangeRate) {
+        this.exchangeRate = exchangeRate;
     }
 
     @Override

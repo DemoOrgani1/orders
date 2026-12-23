@@ -14,6 +14,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import works.weave.socks.orders.entities.CustomerOrder;
 import works.weave.socks.orders.entities.Item;
+import works.weave.socks.orders.entities.OrderReturn;
 import works.weave.socks.orders.entities.PendingReservation;
 import works.weave.socks.orders.values.OrderStatus;
 
@@ -84,9 +85,11 @@ public class StockReconciler {
         int released = 0;
         for (PendingReservation pending : mongo.find(stale, PendingReservation.class)) {
             String id = pending.getId();
-            boolean owned = mongo.exists(new Query(Criteria.where("reservationId").is(id)), CustomerOrder.class);
+            boolean owned = mongo.exists(new Query(Criteria.where("reservationId").is(id)), CustomerOrder.class)
+                    || mongo.exists(new Query(Criteria.where("replacementReservationId").is(id)), OrderReturn.class);
             if (owned) {
-                // The order was saved but the record wasn't removed. The order owns the stock: keep it.
+                // The order (or a return's replacement) was saved but the record wasn't removed. It owns the stock:
+                // keep it.
                 remove(id);
                 continue;
             }

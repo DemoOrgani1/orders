@@ -17,6 +17,7 @@ import works.weave.socks.orders.resources.CouponQuoteRequest;
 import works.weave.socks.orders.resources.CouponQuoteResponse;
 import works.weave.socks.orders.resources.NewOrderResource;
 import works.weave.socks.orders.services.AsyncGetService;
+import works.weave.socks.orders.services.CheckoutOrders;
 import works.weave.socks.orders.services.CouponService;
 import works.weave.socks.orders.services.InvalidBasketException;
 import works.weave.socks.orders.services.InvalidCouponException;
@@ -57,6 +58,7 @@ public class UnitOrdersControllerCoupons {
     private final OrdersConfigurationProperties config = new OrdersConfigurationProperties();
     private AsyncGetService async;
     private CustomerOrderRepository orders;
+    private CheckoutOrders checkout;
     private CouponRepository coupons;
     private MembershipService memberships;
     private ReservationService stock;
@@ -96,6 +98,8 @@ public class UnitOrdersControllerCoupons {
         ReflectionTestUtils.setField(controller, "config", config);
         ReflectionTestUtils.setField(controller, "asyncGetService", async);
         ReflectionTestUtils.setField(controller, "customerOrderRepository", orders);
+        checkout = CheckoutOrdersStub.backedBy(orders);
+        ReflectionTestUtils.setField(controller, "checkoutOrders", checkout);
         when(coupons.findByCode("BIGOFF"))
                 .thenReturn(new Coupon("BIGOFF", DiscountType.FIXED, 100f, 0f, null, true));
         memberships = mock(MembershipService.class);
@@ -167,6 +171,8 @@ public class UnitOrdersControllerCoupons {
         }
         verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
         verify(orders, never()).save(any(CustomerOrder.class));
+        // the pending order is cancelled with the coupon's own message
+        verify(checkout).fail(anyString(), contains("minimum order of $25.00"));
     }
 
     @Test
@@ -239,10 +245,11 @@ public class UnitOrdersControllerCoupons {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void checkoutDoesNotShipTheOrderIsPlacedUntilDispatch() {
+    public void checkoutDoesNotShipTheOrderIsConfirmedUntilDispatch() {
         CustomerOrder saved = controller.newOrder(order(null));
 
-        assertEquals("PLACED", saved.getStatus());
+        assertEquals("CONFIRMED", saved.getStatus());
+        assertNotNull(saved.getConfirmedAt());
         assertNull(saved.getShipment());
         verify(async, never()).postResource(eq(config.getShippingUri()), any(), any(ParameterizedTypeReference.class));
     }
@@ -265,6 +272,75 @@ public class UnitOrdersControllerCoupons {
         assertEquals(8.79f, quote.savings, DELTA);
     }
 
+    // ---- Currencies ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void orderInPoundsIsPricedChargedAndRecordedInPounds() {
+        NewOrderResource resource = order("SAVE10");
+        resource.currency = "gbp";
+
+        CustomerOrder saved = controller.newOrder(resource);
+
+        // 2 x $10.00 -> 2 x £7.90 = 15.80; SAVE10 1.58; shipping £3.94 -> 18.16
+        ArgumentCaptor<Object> body = ArgumentCaptor.forClass(Object.class);
+        verify(async).postResource(eq(config.getPaymentUri()), body.capture(), any(ParameterizedTypeReference.class));
+        PaymentRequest charged = (PaymentRequest) body.getValue();
+        assertEquals(18.16f, charged.getAmount(), DELTA);
+        assertEquals("GBP", charged.getCurrency());
+        assertEquals(0.79f, charged.getExchangeRate(), DELTA);
+
+        assertEquals("GBP", saved.getCurrency());
+        assertEquals(0.79f, saved.getExchangeRate(), DELTA);
+        assertEquals(15.80f, saved.getSubtotal(), DELTA);
+        assertEquals(1.58f, saved.getDiscount(), DELTA);
+        assertEquals(3.94f, saved.getShipping(), DELTA);
+        assertEquals(18.16f, saved.getTotal(), DELTA);
+        Item line = saved.getItems().iterator().next();
+        assertEquals(7.90f, line.getUnitPrice(), DELTA);   // the price as charged, not the USD catalogue price
+        assertEquals(2, line.getQuantity());
+    }
+
+    @Test
+    public void usdOrdersRecordUsd() {
+        CustomerOrder saved = controller.newOrder(order(null));
+        assertEquals("USD", saved.getCurrency());
+        assertEquals(1f, saved.getExchangeRate(), DELTA);
+        assertEquals(10.00f, saved.getItems().iterator().next().getUnitPrice(), DELTA);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void anUnsupportedCurrencyIsRefusedBeforeStockOrPayment() {
+        NewOrderResource resource = order(null);
+        resource.currency = "JPY";
+        try {
+            controller.newOrder(resource);
+            fail("Expected UnsupportedCurrencyException");
+        } catch (works.weave.socks.orders.services.UnsupportedCurrencyException expected) {
+            // ok
+        }
+        verify(stock, never()).reserve(any(List.class));
+        verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
+    }
+
+    @Test
+    public void couponQuoteInEuros() {
+        CouponQuoteRequest request = new CouponQuoteRequest();
+        request.code = "SAVE10";
+        request.items = ITEMS;
+        request.currency = "EUR";
+
+        CouponQuoteResponse quote = controller.quoteCoupon(request);
+
+        // 2 x €9.20 = 18.40; 10% = 1.84; shipping €4.59
+        assertEquals("EUR", quote.currency);
+        assertEquals(18.40f, quote.subtotal, DELTA);
+        assertEquals(1.84f, quote.discount, DELTA);
+        assertEquals(4.59f, quote.shipping, DELTA);
+        assertEquals(21.15f, quote.total, DELTA);
+    }
+
     // ---- Stock ----
 
     @Test
@@ -272,13 +348,33 @@ public class UnitOrdersControllerCoupons {
     public void stockIsReservedBeforePaymentAndKeptWhenTheOrderIsPlaced() {
         CustomerOrder saved = controller.newOrder(order(null));
 
-        InOrder inOrder = inOrder(stock, async, orders);
+        InOrder inOrder = inOrder(checkout, stock, async, orders);
+        inOrder.verify(checkout).pending(any(CustomerOrder.class)); // the order exists, PENDING, before anything else
         inOrder.verify(stock).reserve(any(List.class));
         inOrder.verify(async).postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
         inOrder.verify(orders).save(any(CustomerOrder.class));
         inOrder.verify(stock).placed("res-1");
         assertEquals("res-1", saved.getReservationId());
         verify(stock, never()).abandon(anyString(), any(List.class));
+        verify(checkout, never()).fail(anyString(), anyString());
+    }
+
+    @Test
+    public void thePendingOrderCarriesNoReservationOrPointsUntilConfirmed() {
+        ArgumentCaptor<CustomerOrder> pending = ArgumentCaptor.forClass(CustomerOrder.class);
+
+        CustomerOrder saved = controller.newOrder(order(null));
+
+        verify(checkout).pending(pending.capture());
+        assertEquals(saved.getId(), pending.getValue().getId());
+        assertEquals("57a98d98e4b00679b4a830af", pending.getValue().getCustomerId());
+        assertNotNull(pending.getValue().getDate());
+        assertEquals("USD", pending.getValue().getCurrency());
+        // so the stock and loyalty reconcilers treat it as "not placed" until it is confirmed
+        assertNull(pending.getValue().getReservationId());
+        assertNull(pending.getValue().getPointsAwarded());
+        assertEquals(0L, pending.getValue().getPointsRedeemed());
+        assertEquals("res-1", saved.getReservationId());
     }
 
     @Test
@@ -294,6 +390,7 @@ public class UnitOrdersControllerCoupons {
         }
         verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
         verify(orders, never()).save(any(CustomerOrder.class));
+        verify(checkout).fail(anyString(), eq("A service was unavailable"));
     }
 
     @Test
@@ -309,6 +406,7 @@ public class UnitOrdersControllerCoupons {
         verify(async, never()).postResource(any(URI.class), any(), any(ParameterizedTypeReference.class));
         verify(orders, never()).save(any(CustomerOrder.class));
         verify(stock, never()).abandon(anyString(), any(List.class)); // nothing was reserved
+        verify(checkout).fail(anyString(), eq("Holy is out of stock."));
     }
 
     @Test
@@ -325,6 +423,22 @@ public class UnitOrdersControllerCoupons {
         verify(stock).abandon(eq("res-1"), any(List.class));
         verify(stock, never()).placed(anyString());
         verify(orders, never()).save(any(CustomerOrder.class));
+        verify(checkout).fail(anyString(), eq("Payment declined"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aDeclineReasonFromPaymentIsNotShownAsTheCancelReason() {
+        // payment's own message is not written for shoppers; the order just says it was declined
+        doReturn(new AsyncResult<>(new PaymentResponse(false, "Payment declined: amount exceeds 100.00"))).when(async)
+                .postResource(eq(config.getPaymentUri()), any(), any(ParameterizedTypeReference.class));
+        try {
+            controller.newOrder(order(null));
+            fail("Expected PaymentDeclinedException");
+        } catch (IllegalStateException expected) {
+            // ok: the HTTP answer is unchanged
+        }
+        verify(checkout).fail(anyString(), eq("Payment declined"));
     }
 
     @Test
@@ -338,6 +452,7 @@ public class UnitOrdersControllerCoupons {
             // ok
         }
         verify(stock).abandon(eq("res-1"), any(List.class));
+        verify(checkout).fail(anyString(), eq("A service was unavailable"));
     }
 
     @Test

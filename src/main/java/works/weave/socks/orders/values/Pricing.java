@@ -3,10 +3,15 @@ package works.weave.socks.orders.values;
 /**
  * Full price breakdown of an order or basket. All amounts are rounded to cents.
  *
- * total   = subtotal - memberDiscount - discount + shipping
- * savings = memberDiscount + discount + shippingDiscount
+ * total   = subtotal - memberDiscount - discount - pointsDiscount + shipping
+ * savings = memberDiscount + discount + shippingDiscount   (points are shown separately)
  */
 public class Pricing {
+    private long pointsBalance;
+    private long pointsRedeemed;
+    private float pointsDiscount;
+    private long pointsEarned;
+
     private final float subtotal;
     private final boolean premium;
     private final float memberDiscount;
@@ -16,11 +21,22 @@ public class Pricing {
     private final float discount;
     private final float shipping;
     private final float shippingDiscount;
-    private final float total;
+    private float total;
     private final float savings;
+    private final String currency;
+    private final float exchangeRate;
 
     public Pricing(float subtotal, boolean premium, float memberDiscount, CouponQuote coupon, float discount,
                    float shipping, float shippingDiscount, float total, float savings) {
+        this(subtotal, premium, memberDiscount, coupon, discount, shipping, shippingDiscount, total, savings,
+                "USD", 1F);
+    }
+
+    public Pricing(float subtotal, boolean premium, float memberDiscount, CouponQuote coupon, float discount,
+                   float shipping, float shippingDiscount, float total, float savings, String currency,
+                   float exchangeRate) {
+        this.currency = currency;
+        this.exchangeRate = exchangeRate;
         this.subtotal = subtotal;
         this.premium = premium;
         this.memberDiscount = memberDiscount;
@@ -87,6 +103,46 @@ public class Pricing {
         return savings;
     }
 
+    /** USD, EUR, GBP or INR: every amount here is in this currency. */
+    public String getCurrency() {
+        return currency;
+    }
+
+    /** Units of the currency per US dollar used for these amounts (1 for USD). */
+    public float getExchangeRate() {
+        return exchangeRate;
+    }
+
+    /** The customer's loyalty points before this order (0 when unknown or logged out; can be below 0). */
+    public long getPointsBalance() {
+        return pointsBalance;
+    }
+
+    /** Points spent on this order. */
+    public long getPointsRedeemed() {
+        return pointsRedeemed;
+    }
+
+    /** Taken off the items by the points spent, in the currency. */
+    public float getPointsDiscount() {
+        return pointsDiscount;
+    }
+
+    /** Points this order earns: whole US dollars paid for items, after every discount. */
+    public long getPointsEarned() {
+        return pointsEarned;
+    }
+
+    /** Sets the loyalty step (applied last by PricingService) and the total it leaves. */
+    public void applyLoyalty(long pointsBalance, long pointsRedeemed, float pointsDiscount, long pointsEarned,
+                             float total) {
+        this.pointsBalance = pointsBalance;
+        this.pointsRedeemed = pointsRedeemed;
+        this.pointsDiscount = pointsDiscount;
+        this.pointsEarned = pointsEarned;
+        this.total = total;
+    }
+
     @Override
     public String toString() {
         return "Pricing{" +
@@ -99,6 +155,9 @@ public class Pricing {
                 ", shippingDiscount=" + shippingDiscount +
                 ", total=" + total +
                 ", savings=" + savings +
+                ", pointsRedeemed=" + pointsRedeemed +
+                ", pointsDiscount=" + pointsDiscount +
+                ", pointsEarned=" + pointsEarned +
                 '}';
     }
 }

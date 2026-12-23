@@ -82,6 +82,18 @@ public class UnitStockReconciler {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void aReservationOwnedByAReturnsReplacementIsNeverReleased() {
+        pending(reservation("res-1"));
+        when(mongo.exists(any(Query.class), eq(CustomerOrder.class))).thenReturn(false);
+        when(mongo.exists(any(Query.class), eq(works.weave.socks.orders.entities.OrderReturn.class))).thenReturn(true);
+
+        assertEquals(0, reconciler.releaseAbandonedReservations());
+        verify(stock, never()).release(any(String.class), any(List.class));
+        verify(mongo).remove(any(Query.class), eq(PendingReservation.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void aFailedReleaseIsKeptForTheNextRun() {
         pending(reservation("res-1"));
         when(stock.release(eq("res-1"), any(List.class))).thenReturn(false);

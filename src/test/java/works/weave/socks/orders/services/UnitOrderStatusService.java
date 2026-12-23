@@ -83,6 +83,83 @@ public class UnitOrderStatusService {
         verify(mongo).updateFirst(any(Query.class), any(Update.class), eq(CustomerOrder.class));
     }
 
+    // ---- refunds ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void cancellingOpensTheRefundAndTriesItAtOnce() {
+        RefundService refunds = mock(RefundService.class);
+        service.setRefundService(refunds);
+        atomicUpdateReturns(order("CANCELLED", OWNER));
+        when(stock.release(any(String.class), any(List.class))).thenReturn(true);
+        doAnswer(invocation -> {
+            ((CustomerOrder) invocation.getArguments()[0]).setRefundStatus("PENDING");
+            return null;
+        }).when(refunds).open(any(CustomerOrder.class));
+        CustomerOrder refunded = order("CANCELLED", OWNER);
+        refunded.setRefundStatus("REFUNDED");
+        refunded.setRefundedAt(Date.from(NOW));
+        when(refunds.refund(ORDER)).thenReturn(refunded);
+
+        CustomerOrder cancelled = service.cancel(ORDER, OWNER);
+
+        assertEquals("CANCELLED", cancelled.getStatus());
+        assertEquals("REFUNDED", cancelled.getRefundStatus());
+        assertEquals(Date.from(NOW), cancelled.getRefundedAt());
+        org.mockito.InOrder inOrder = inOrder(stock, refunds);
+        inOrder.verify(stock).release(any(String.class), any(List.class)); // stock first
+        inOrder.verify(refunds).open(any(CustomerOrder.class));
+        inOrder.verify(refunds).refund(ORDER);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aRefundFailureNeverFailsTheCancellation() {
+        RefundService refunds = mock(RefundService.class);
+        service.setRefundService(refunds);
+        atomicUpdateReturns(order("CANCELLED", OWNER));
+        when(stock.release(any(String.class), any(List.class))).thenReturn(true);
+        doThrow(new RuntimeException("db hiccup")).when(refunds).open(any(CustomerOrder.class));
+
+        CustomerOrder cancelled = service.cancel(ORDER, OWNER);
+
+        assertEquals("CANCELLED", cancelled.getStatus());
+        assertTrue(cancelled.getStockRestored());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void nothingToRefundMeansNoPaymentCall() {
+        RefundService refunds = mock(RefundService.class);
+        service.setRefundService(refunds);
+        atomicUpdateReturns(order("CANCELLED", OWNER));
+        doAnswer(invocation -> {
+            ((CustomerOrder) invocation.getArguments()[0]).setRefundStatus("NOT_REQUIRED");
+            return null;
+        }).when(refunds).open(any(CustomerOrder.class));
+
+        assertEquals("NOT_REQUIRED", service.cancel(ORDER, OWNER).getRefundStatus());
+        verify(refunds, never()).refund(any(String.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void aCancelledOrderIsNeverHandedToShipping() {
+        atomicUpdateReturns(null); // the dispatch claim only matches CONFIRMED orders
+        when(orders.findOne(ORDER)).thenReturn(order("CANCELLED", OWNER));
+        try {
+            service.ship(ORDER);
+            fail("Expected OrderStatusConflictException");
+        } catch (OrderStatusConflictException expected) {
+            // ok
+        }
+        verify(async, never()).postResource(any(java.net.URI.class), any(), any(ParameterizedTypeReference.class));
+        org.mockito.ArgumentCaptor<Query> claim = org.mockito.ArgumentCaptor.forClass(Query.class);
+        verify(mongo).findAndModify(claim.capture(), any(Update.class), any(FindAndModifyOptions.class),
+                eq(CustomerOrder.class));
+        assertTrue(claim.getValue().getQueryObject().toString().contains("CONFIRMED"));
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     public void cancellingAnOrderWithAReservationReleasesItById() {
@@ -97,7 +174,7 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void theAtomicUpdateOnlyMatchesThisCustomersPlacedOrder() {
+    public void theAtomicUpdateOnlyMatchesThisCustomersConfirmedOrder() {
         atomicUpdateReturns(order("CANCELLED", OWNER));
         when(stock.release(any(String.class), any(List.class))).thenReturn(true);
 
@@ -110,10 +187,11 @@ public class UnitOrderStatusService {
         String criteria = query.getValue().getQueryObject().toString();
         assertTrue(criteria, criteria.contains(ORDER));
         assertTrue(criteria, criteria.contains(OWNER));
-        assertTrue(criteria, criteria.contains("PLACED"));
-        String set = update.getValue().getUpdateObject().toString();
-        assertTrue(set, set.contains("CANCELLED"));
-        assertTrue(set, set.contains("cancelledAt"));
+        assertTrue(criteria, criteria.contains("CONFIRMED"));
+        com.mongodb.DBObject set = (com.mongodb.DBObject) update.getValue().getUpdateObject().get("$set");
+        assertEquals("CANCELLED", set.get("status"));
+        assertEquals(Date.from(NOW), set.get("cancelledAt"));
+        assertEquals("Cancelled by you", set.get("cancelReason"));
     }
 
     @Test
@@ -160,9 +238,30 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
+    public void deliveredAndPendingOrdersCannotBeCancelled() {
+        atomicUpdateReturns(null);
+        when(orders.findOne(ORDER)).thenReturn(order("DELIVERED", OWNER));
+        try {
+            service.cancel(ORDER, OWNER);
+            fail("Expected OrderStatusConflictException");
+        } catch (OrderStatusConflictException e) {
+            assertEquals("This order has already been delivered and can't be cancelled.", e.getMessage());
+        }
+        when(orders.findOne(ORDER)).thenReturn(order("PENDING", OWNER));
+        try {
+            service.cancel(ORDER, OWNER);
+            fail("Expected OrderStatusConflictException");
+        } catch (OrderStatusConflictException e) {
+            assertEquals("This order is still being placed and can't be cancelled yet.", e.getMessage());
+        }
+        verify(stock, never()).release(any(String.class), any(List.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     public void anotherCustomersOrderLooksNotFound() {
         atomicUpdateReturns(null);
-        when(orders.findOne(ORDER)).thenReturn(order("PLACED", "someone-else"));
+        when(orders.findOne(ORDER)).thenReturn(order("CONFIRMED", "someone-else"));
         try {
             service.cancel(ORDER, OWNER);
             fail("Expected OrderNotFoundException");
@@ -185,12 +284,22 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void dispatchingAPlacedOrderHandsTheShipmentToShipping() {
+    public void dispatchingAConfirmedOrderHandsTheShipmentToShipping() {
         atomicUpdateReturns(order("SHIPPED", OWNER));
         Shipment shipment = new Shipment("ship-1", OWNER);
         shippingReplies(shipment);
 
         CustomerOrder shipped = service.ship(ORDER);
+
+        // the claim moves CONFIRMED -> SHIPPED and records when
+        org.mockito.ArgumentCaptor<Query> claimQuery = org.mockito.ArgumentCaptor.forClass(Query.class);
+        org.mockito.ArgumentCaptor<Update> claimUpdate = org.mockito.ArgumentCaptor.forClass(Update.class);
+        verify(mongo).findAndModify(claimQuery.capture(), claimUpdate.capture(), any(FindAndModifyOptions.class),
+                eq(CustomerOrder.class));
+        assertTrue(claimQuery.getValue().getQueryObject().toString().contains("CONFIRMED"));
+        com.mongodb.DBObject claimSet = (com.mongodb.DBObject) claimUpdate.getValue().getUpdateObject().get("$set");
+        assertEquals("SHIPPED", claimSet.get("status"));
+        assertEquals(Date.from(NOW), claimSet.get("shippedAt"));
 
         assertEquals("SHIPPED", shipped.getStatus());
         assertEquals(shipment, shipped.getShipment());
@@ -214,7 +323,7 @@ public class UnitOrderStatusService {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void connectionRefusedPutsTheOrderBackToPlacedWithBackoff() {
+    public void connectionRefusedPutsTheOrderBackToConfirmedWithBackoff() {
         CustomerOrder claimed = order("SHIPPED", OWNER);
         claimed.setDispatchAttempts(2);
         atomicUpdateReturns(claimed);
@@ -231,8 +340,11 @@ public class UnitOrderStatusService {
         verify(mongo).updateFirst(query.capture(), update.capture(), eq(CustomerOrder.class));
         assertTrue(query.getValue().getQueryObject().toString(), query.getValue().getQueryObject().toString().contains("SHIPPED"));
         com.mongodb.DBObject set = (com.mongodb.DBObject) update.getValue().getUpdateObject().get("$set");
-        assertEquals("PLACED", set.get("status"));
+        assertEquals("CONFIRMED", set.get("status"));
         assertEquals(3, set.get("dispatchAttempts"));
+        // it never left, so it has no shipping date
+        assertTrue(update.getValue().getUpdateObject().toString(),
+                ((com.mongodb.DBObject) update.getValue().getUpdateObject().get("$unset")).containsField("shippedAt"));
         // third refusal: 60s * 2^2
         assertEquals(Date.from(NOW.plusSeconds(240)), set.get("nextDispatchAt"));
     }
@@ -268,7 +380,7 @@ public class UnitOrderStatusService {
         verify(mongo).updateFirst(any(Query.class), update.capture(), eq(CustomerOrder.class));
         String set = update.getValue().getUpdateObject().toString();
         assertTrue(set, set.contains("shipmentConfirmed"));
-        assertFalse(set, set.contains("PLACED"));
+        assertFalse(set, set.contains("CONFIRMED"));
     }
 
     @Test
@@ -327,5 +439,49 @@ public class UnitOrderStatusService {
     public void shippingAnUnknownOrderIsNotFound() {
         atomicUpdateReturns(null);
         service.ship(ORDER);
+    }
+
+    // ---- delivery ----
+
+    @Test
+    public void deliveringAShippedOrderRecordsWhen() {
+        atomicUpdateReturns(order("DELIVERED", OWNER));
+
+        assertEquals("DELIVERED", service.deliver(ORDER).getStatus());
+
+        org.mockito.ArgumentCaptor<Query> query = org.mockito.ArgumentCaptor.forClass(Query.class);
+        org.mockito.ArgumentCaptor<Update> update = org.mockito.ArgumentCaptor.forClass(Update.class);
+        verify(mongo).findAndModify(query.capture(), update.capture(), any(FindAndModifyOptions.class),
+                eq(CustomerOrder.class));
+        assertTrue(query.getValue().getQueryObject().toString().contains("\"status\" : \"SHIPPED\""));
+        com.mongodb.DBObject set = (com.mongodb.DBObject) update.getValue().getUpdateObject().get("$set");
+        assertEquals("DELIVERED", set.get("status"));
+        assertEquals(Date.from(NOW), set.get("deliveredAt"));
+    }
+
+    @Test
+    public void onlyShippedOrdersCanBeDelivered() {
+        String[][] cases = {
+                {"CONFIRMED", "This order hasn't shipped yet and can't be delivered."},
+                {"PENDING", "This order hasn't shipped yet and can't be delivered."},
+                {"DELIVERED", "This order has already been delivered."},
+                {"CANCELLED", "This order has been cancelled and can't be delivered."},
+        };
+        for (String[] c : cases) {
+            atomicUpdateReturns(null);
+            when(orders.findOne(ORDER)).thenReturn(order(c[0], OWNER));
+            try {
+                service.deliver(ORDER);
+                fail("Expected OrderStatusConflictException for " + c[0]);
+            } catch (OrderStatusConflictException e) {
+                assertEquals(c[1], e.getMessage());
+            }
+        }
+    }
+
+    @Test(expected = OrderNotFoundException.class)
+    public void deliveringAnUnknownOrderIsNotFound() {
+        atomicUpdateReturns(null);
+        service.deliver(ORDER);
     }
 }

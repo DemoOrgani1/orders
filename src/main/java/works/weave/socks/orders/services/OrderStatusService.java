@@ -22,6 +22,7 @@ import java.net.UnknownHostException;
 import org.springframework.web.client.HttpStatusCodeException;
 import works.weave.socks.orders.repositories.CustomerOrderRepository;
 import works.weave.socks.orders.values.OrderStatus;
+import works.weave.socks.orders.values.RefundStatus;
 
 import java.time.Clock;
 import java.util.ArrayList;
@@ -30,11 +31,15 @@ import java.util.List;
 import works.weave.socks.orders.entities.Item;
 
 /**
- * Order status changes. Each change is a single atomic findAndModify that only matches while the order is
- * still PLACED, so a double click or two concurrent requests can never cancel (and restore stock) twice.
+ * Order status changes. Each change is a single atomic findAndModify that only matches the status it moves from
+ * (cancel and ship: CONFIRMED; deliver: SHIPPED), so a double click or two concurrent requests can never cancel
+ * (and restore stock), ship or deliver twice.
  */
 @Service
 public class OrderStatusService {
+    /** The cancelReason recorded when the shopper cancels their own order. */
+    public static final String CANCELLED_BY_SHOPPER = "Cancelled by you";
+
     private final Logger LOG = LoggerFactory.getLogger(getClass());
 
     private final MongoOperations mongo;
@@ -44,12 +49,27 @@ public class OrderStatusService {
     private final OrdersConfigurationProperties config;
     private final long timeoutSeconds;
     private final Clock clock;
+    private RefundService refundService;
+    private OrderLoyalty orderLoyalty;
 
     @Autowired
     public OrderStatusService(MongoOperations mongo, CustomerOrderRepository orders, StockService stockService,
                               AsyncGetService asyncGetService, OrdersConfigurationProperties config,
+                              RefundService refundService, OrderLoyalty orderLoyalty,
                               @Value("${http.timeout:5}") long timeoutSeconds) {
         this(mongo, orders, stockService, asyncGetService, config, timeoutSeconds, Clock.systemUTC());
+        this.refundService = refundService;
+        this.orderLoyalty = orderLoyalty;
+    }
+
+    /** For tests and wiring: loyalty points taken back and given back when an order is cancelled. */
+    public void setOrderLoyalty(OrderLoyalty orderLoyalty) {
+        this.orderLoyalty = orderLoyalty;
+    }
+
+    /** For tests and wiring: the refunds made when an order is cancelled. */
+    public void setRefundService(RefundService refundService) {
+        this.refundService = refundService;
     }
 
     public OrderStatusService(MongoOperations mongo, CustomerOrderRepository orders, StockService stockService,
@@ -65,7 +85,7 @@ public class OrderStatusService {
     }
 
     /**
-     * The shopper cancels their own order while it is PLACED; its stock goes back to the catalogue.
+     * The shopper cancels their own order while it is CONFIRMED; its stock goes back to the catalogue.
      *
      * @throws OrderNotFoundException        no such order, or it belongs to another customer
      * @throws OrderStatusConflictException  already shipped (including legacy orders) or already cancelled
@@ -76,8 +96,9 @@ public class OrderStatusService {
         }
         Query placedAndOwned = new Query(Criteria.where("id").is(orderId)
                 .and("customerId").is(customerId)
-                .and("status").is(OrderStatus.PLACED));
-        Update cancel = new Update().set("status", OrderStatus.CANCELLED).set("cancelledAt", Date.from(clock.instant()));
+                .and("status").is(OrderStatus.CONFIRMED));
+        Update cancel = new Update().set("status", OrderStatus.CANCELLED).set("cancelledAt", Date.from(clock.instant()))
+                .set("cancelReason", CANCELLED_BY_SHOPPER);
         CustomerOrder cancelled = mongo.findAndModify(placedAndOwned, cancel,
                 FindAndModifyOptions.options().returnNew(true), CustomerOrder.class);
         if (cancelled == null) {
@@ -98,7 +119,39 @@ public class OrderStatusService {
         mongo.updateFirst(new Query(Criteria.where("id").is(orderId)), new Update().set("stockRestored", restored),
                 CustomerOrder.class);
         cancelled.setStockRestored(restored);
+        refundCancelled(cancelled);
+        // Earned points taken back, spent points given back: each at most once (only this call got the
+        // CONFIRMED -> CANCELLED update above, and the ledger refuses a second entry anyway).
+        if (orderLoyalty != null) {
+            orderLoyalty.reverseQuietly(cancelled);
+        }
         return cancelled;
+    }
+
+    /**
+     * Pays back the items of a just-cancelled order (shipping is kept). A refund that can't be made now stays
+     * PENDING and the RefundRetrier retries it; it never undoes or fails the cancellation.
+     */
+    private void refundCancelled(CustomerOrder cancelled) {
+        if (refundService == null) {
+            return;
+        }
+        try {
+            refundService.open(cancelled);
+            if (!RefundStatus.PENDING.equals(cancelled.getRefundStatus())) {
+                return;
+            }
+            CustomerOrder result = refundService.refund(cancelled.getId());
+            if (result != null) {
+                cancelled.setRefundStatus(result.getRefundStatus());
+                cancelled.setRefundedAt(result.getRefundedAt());
+                cancelled.setRefundAttempts(result.getRefundAttempts());
+                cancelled.setNextRefundAt(result.getNextRefundAt());
+            }
+        } catch (RuntimeException e) {
+            LOG.error("Order " + cancelled.getId() + " cancelled but its refund could not be started; the refund "
+                    + "retrier will pick it up if it was recorded", e);
+        }
     }
 
     /** First retry after a refused dispatch; doubles with each further refusal. */
@@ -107,24 +160,25 @@ public class OrderStatusService {
     static final long MAX_RETRY_SECONDS = 30 * 60;
 
     /**
-     * Dispatches a PLACED order: claims it atomically (PLACED -> SHIPPED, so it can no longer be cancelled and no
+     * Dispatches a CONFIRMED order: claims it atomically (CONFIRMED -> SHIPPED, so it can no longer be cancelled and no
      * other dispatcher can take it), then hands the shipment to shipping. Used by the DispatchScheduler once the
      * cancellation window has passed, and by staff through the internal endpoint.
      * <p>
      * Only when shipping <b>definitely</b> did not take the shipment (connection refused, or it answered with an
-     * error status) does the order go back to PLACED, to be retried after a backoff. When it is unknown whether
+     * error status) does the order go back to CONFIRMED, to be retried after a backoff. When it is unknown whether
      * shipping took it (a timeout), or shipping took it but recording that failed, the order stays SHIPPED with
      * shipmentConfirmed=false: it is never sent twice and can no longer be cancelled (its stock is with the
      * shipment). Staff check those by hand; shipping keeps no record to reconcile against.
      *
-     * @throws ShippingUnavailableException shipping refused; the order is back to PLACED and will be retried later
+     * @throws ShippingUnavailableException shipping refused; the order is back to CONFIRMED and will be retried later
      */
     public CustomerOrder ship(String orderId) {
         if (isBlank(orderId)) {
             throw new OrderNotFoundException();
         }
-        Query placed = new Query(Criteria.where("id").is(orderId).and("status").is(OrderStatus.PLACED));
-        CustomerOrder shipped = mongo.findAndModify(placed, new Update().set("status", OrderStatus.SHIPPED),
+        Query placed = new Query(Criteria.where("id").is(orderId).and("status").is(OrderStatus.CONFIRMED));
+        CustomerOrder shipped = mongo.findAndModify(placed,
+                new Update().set("status", OrderStatus.SHIPPED).set("shippedAt", Date.from(clock.instant())),
                 FindAndModifyOptions.options().returnNew(true), CustomerOrder.class);
         if (shipped == null) {
             CustomerOrder existing = orders.findOne(orderId);
@@ -173,6 +227,37 @@ public class OrderStatusService {
         return shipped;
     }
 
+    /**
+     * Marks a SHIPPED order as delivered (SHIPPED -> DELIVERED, atomically, recording deliveredAt). Used by staff
+     * through the internal endpoint and by the DeliveryScheduler.
+     *
+     * @throws OrderNotFoundException       no such order
+     * @throws OrderStatusConflictException not SHIPPED (still confirmed, already delivered, or cancelled)
+     */
+    public CustomerOrder deliver(String orderId) {
+        if (isBlank(orderId)) {
+            throw new OrderNotFoundException();
+        }
+        Query shipped = new Query(Criteria.where("id").is(orderId).and("status").is(OrderStatus.SHIPPED));
+        CustomerOrder delivered = mongo.findAndModify(shipped,
+                new Update().set("status", OrderStatus.DELIVERED).set("deliveredAt", Date.from(clock.instant())),
+                FindAndModifyOptions.options().returnNew(true), CustomerOrder.class);
+        if (delivered != null) {
+            return delivered;
+        }
+        CustomerOrder existing = orders.findOne(orderId);
+        if (existing == null) {
+            throw new OrderNotFoundException();
+        }
+        if (OrderStatus.DELIVERED.equals(existing.getStatus())) {
+            throw new OrderStatusConflictException("This order has already been delivered.");
+        }
+        if (OrderStatus.CANCELLED.equals(existing.getStatus())) {
+            throw new OrderStatusConflictException("This order has been cancelled and can't be delivered.");
+        }
+        throw new OrderStatusConflictException("This order hasn't shipped yet and can't be delivered.");
+    }
+
     /** True only when shipping certainly did not take the shipment: it refused the connection or answered an error. */
     static boolean definitelyRefused(Throwable e) {
         Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
@@ -198,10 +283,10 @@ public class OrderStatusService {
         Date next = Date.from(clock.instant().plusSeconds(delay));
         mongo.updateFirst(new Query(Criteria.where("id").is(claimed.getId()).and("status").is(OrderStatus.SHIPPED)
                         .and("shipment").is(null)),
-                new Update().set("status", OrderStatus.PLACED).set("dispatchAttempts", attempts)
+                new Update().set("status", OrderStatus.CONFIRMED).unset("shippedAt").set("dispatchAttempts", attempts)
                         .set("nextDispatchAt", next),
                 CustomerOrder.class);
-        LOG.warn("Shipping refused order " + claimed.getId() + " (attempt " + attempts + "); it stays Placed and "
+        LOG.warn("Shipping refused order " + claimed.getId() + " (attempt " + attempts + "); it stays Confirmed and "
                 + "will be retried after " + next, e);
         throw new ShippingUnavailableException("The order could not be handed to shipping right now.", e);
     }
@@ -225,8 +310,15 @@ public class OrderStatusService {
         if (OrderStatus.CANCELLED.equals(status)) {
             return new OrderStatusConflictException("This order has already been cancelled.");
         }
+        if (OrderStatus.DELIVERED.equals(status)) {
+            return new OrderStatusConflictException("This order has already been delivered and can't be " + action + ".");
+        }
         if (OrderStatus.isShipped(status)) {
             return new OrderStatusConflictException("This order has already shipped and can't be " + action + ".");
+        }
+        if (OrderStatus.PENDING.equals(status)) {
+            return new OrderStatusConflictException("This order is still being placed and can't be " + action
+                    + " yet.");
         }
         return new OrderStatusConflictException("This order can't be " + action + " right now.");
     }

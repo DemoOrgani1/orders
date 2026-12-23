@@ -39,6 +39,32 @@ public class UnitStockService {
     }
 
     @Test
+    public void restockSendsTheReturnIdAndTheSocks() {
+        catalogue.expect(requestTo("http://catalogue/stock/restock")).andExpect(method(HttpMethod.POST))
+                .andExpect(content().string("{\"items\":[{\"id\":\"holy\",\"quantity\":2},{\"id\":\"colourful\","
+                        + "\"quantity\":1}],\"restockId\":\"o1-R1\"}"))
+                .andRespond(withSuccess("{\"status\":\"ok\"}", MediaType.APPLICATION_JSON));
+        assertTrue(stock.restock("o1-R1", basket()));
+        catalogue.verify();
+    }
+
+    @Test
+    public void restockSendsTheInternalTokenWhenOneIsSet() {
+        stock.setInternalToken("s3cret");
+        catalogue.expect(requestTo("http://catalogue/stock/restock")).andExpect(header("X-Internal-Token", "s3cret"))
+                .andRespond(withSuccess("{\"status\":\"ok\"}", MediaType.APPLICATION_JSON));
+        assertTrue(stock.restock("o1-R1", basket()));
+        catalogue.verify();
+    }
+
+    @Test
+    public void aFailedRestockIsReportedNotThrown() {
+        catalogue.expect(requestTo("http://catalogue/stock/restock")).andRespond(withServerError());
+        assertFalse(stock.restock("o1-R1", basket()));
+        assertFalse(stock.restock("o1-R1", Collections.<Item>emptyList()));
+    }
+
+    @Test
     public void reserveSendsOneLinePerSockWithQuantitiesAddedUp() {
         catalogue.expect(requestTo(RESERVE)).andExpect(method(HttpMethod.POST))
                 .andExpect(content().string("{\"items\":[{\"id\":\"holy\",\"quantity\":2},{\"id\":\"colourful\",\"quantity\":1}]}"))

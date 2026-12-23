@@ -13,4 +13,6 @@ public class CouponQuoteRequest {
     public String customerId;
     @URL
     public URI items;
+    /** USD (default), EUR, GBP or INR. */
+    public String currency;
 }

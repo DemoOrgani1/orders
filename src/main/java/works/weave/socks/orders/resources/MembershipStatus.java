@@ -18,4 +18,6 @@ public class MembershipStatus {
     public float totalSavings;
     /** Number of orders placed as a Premium member. */
     public int memberOrders;
+    /** Currency of the savings amounts (orders in other currencies are converted via their recorded rate). */
+    public String currency;
 }

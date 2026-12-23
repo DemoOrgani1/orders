@@ -39,7 +39,7 @@ public class UnitDispatchScheduler {
     }
 
     @Test
-    public void looksOnlyForPlacedOrdersOlderThanTheWindowOldestFirst() {
+    public void looksOnlyForConfirmedOrdersOlderThanTheWindowOldestFirst() {
         when(mongo.find(any(Query.class), eq(CustomerOrder.class))).thenReturn(Collections.<CustomerOrder>emptyList());
 
         scheduler.dispatchDueOrders();
@@ -47,7 +47,7 @@ public class UnitDispatchScheduler {
         ArgumentCaptor<Query> query = ArgumentCaptor.forClass(Query.class);
         verify(mongo).find(query.capture(), eq(CustomerOrder.class));
         String criteria = query.getValue().getQueryObject().toString();
-        assertTrue(criteria, criteria.contains("\"status\" : \"PLACED\""));
+        assertTrue(criteria, criteria.contains("\"status\" : \"CONFIRMED\""));
         assertTrue(criteria, criteria.contains("$lte"));
         // cutoff = now - 30 minutes
         assertEquals(java.util.Date.from(NOW.minusSeconds(1800)),

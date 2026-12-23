@@ -76,12 +76,36 @@ public class UnitMembershipController {
     }
 
     @Test
-    public void cancelledOrdersDoNotCountAsSavings() {
+    public void savingsAcrossCurrenciesAreReportedInTheRequestedOne() {
+        CustomerOrder dollars = order(true, 1.80f, 0f, 4.99f);             // $6.79
+        CustomerOrder euros = order(true, 1.66f, 0f, 4.59f);               // €6.25 at 0.92 = $6.7935
+        euros.setCurrency("EUR");
+        euros.setExchangeRate(0.92f);
+        when(orders.findByCustomerId(CUSTOMER)).thenReturn(Arrays.asList(dollars, euros));
+
+        MembershipStatus usd = controller.status(CUSTOMER, null);
+        assertEquals("USD", usd.currency);
+        assertEquals(13.58f, usd.premiumSavings, DELTA);
+
+        MembershipStatus eur = controller.status(CUSTOMER, "eur");
+        assertEquals("EUR", eur.currency);
+        assertEquals(12.50f, eur.premiumSavings, DELTA);                   // 13.5835 x 0.92 = 12.4968
+    }
+
+    @Test(expected = works.weave.socks.orders.services.UnsupportedCurrencyException.class)
+    public void savingsInAnUnsupportedCurrencyAreRefused() {
+        controller.status(CUSTOMER, "JPY");
+    }
+
+    @Test
+    public void cancelledAndPendingOrdersDoNotCountAsSavings() {
         CustomerOrder kept = order(true, 1.80f, 1.62f, 4.99f);
-        kept.setStatus("PLACED");
+        kept.setStatus("CONFIRMED");
         CustomerOrder cancelled = order(true, 2.00f, 0f, 4.99f);
         cancelled.setStatus("CANCELLED");
-        when(orders.findByCustomerId(CUSTOMER)).thenReturn(Arrays.asList(kept, cancelled));
+        CustomerOrder pending = order(true, 3.00f, 0f, 4.99f);
+        pending.setStatus("PENDING");
+        when(orders.findByCustomerId(CUSTOMER)).thenReturn(Arrays.asList(kept, cancelled, pending));
 
         MembershipStatus status = controller.status(CUSTOMER);
 

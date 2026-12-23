@@ -36,17 +36,24 @@ public class PricingController {
     @Value(value = "${http.timeout:5}")
     private long timeout;
 
-    /** 200 with the breakdown; 406 with "message" when the coupon cannot be used; 400 without items. */
+    /**
+     * 200 with the breakdown (including loyalty points spent and earned); 406 with "message" when the coupon
+     * cannot be used; 400 without items or with negative points.
+     */
     @RequestMapping(path = "/pricing/quote", consumes = MediaType.APPLICATION_JSON_VALUE, method = RequestMethod.POST)
     public Pricing quote(@RequestBody PricingQuoteRequest request) {
         if (request.items == null) {
             throw new BadRequestException("Pricing quote requires items.");
         }
+        long points = request.points == null ? 0L : request.points;
+        if (points < 0) {
+            throw new BadRequestException("Points to spend must not be negative.");
+        }
         try {
             List<Item> items = asyncGetService.getDataList(request.items, new
                     ParameterizedTypeReference<List<Item>>() {
             }).get(timeout, TimeUnit.SECONDS);
-            return pricingService.price(request.customerId, items, request.coupon);
+            return pricingService.price(request.customerId, items, request.coupon, request.currency, points);
         } catch (TimeoutException e) {
             throw new IllegalStateException("Unable to price basket due to timeout from the carts service.", e);
         } catch (InterruptedException | IOException | ExecutionException e) {

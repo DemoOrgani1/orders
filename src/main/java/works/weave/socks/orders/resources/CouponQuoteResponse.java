@@ -18,4 +18,6 @@ public class CouponQuoteResponse {
     public float memberDiscount;
     public float shippingDiscount;
     public float savings;
+    public String currency;
+    public float exchangeRate;
 }
