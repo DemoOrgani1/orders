@@ -12,8 +12,36 @@ public class OrdersConfigurationProperties {
         return new ServiceUri(new Hostname("payment"), new Domain(domain), "/paymentAuth").toUri();
     }
 
+    /** Payment refunds for cancelled orders, see payment POST /paymentRefund. */
+    public URI getPaymentRefundUri() {
+        return new ServiceUri(new Hostname("payment"), new Domain(domain), "/paymentRefund").toUri();
+    }
+
     public URI getShippingUri() {
         return new ServiceUri(new Hostname("shipping"), new Domain(domain), "/shipping").toUri();
+    }
+
+    /** Catalogue stock reservation (internal), see catalogue POST /stock/reserve. */
+    public URI getStockReserveUri() {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/stock/reserve").toUri();
+    }
+
+    /** Catalogue stock release (internal), see catalogue POST /stock/release. */
+    public URI getStockReleaseUri() {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/stock/release").toUri();
+    }
+
+    /** Catalogue restock of returned socks (internal, once per restockId), see catalogue POST /stock/restock. */
+    public URI getStockRestockUri() {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/stock/restock").toUri();
+    }
+
+    /**
+     * One sock in the catalogue, see catalogue GET /catalogue/{id}. The id must already be checked as safe for a
+     * path segment (CatalogueService does).
+     */
+    public URI getCatalogueItemUri(String id) {
+        return new ServiceUri(new Hostname("catalogue"), new Domain(domain), "/catalogue/" + id).toUri();
     }
 
     public void setDomain(String domain) {

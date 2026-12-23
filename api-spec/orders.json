@@ -254,6 +254,36 @@
                 },
                 "total": {
                     "type": "number"
+                },
+                "subtotal": {
+                    "type": "number"
+                },
+                "shipping": {
+                    "type": "number"
+                },
+                "discount": {
+                    "type": "number"
+                },
+                "couponCode": {
+                    "type": "string"
+                },
+                "premium": {
+                    "type": "boolean"
+                },
+                "memberDiscount": {
+                    "type": "number"
+                },
+                "shippingDiscount": {
+                    "type": "number"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "cancelledAt": {
+                    "type": "string"
+                },
+                "stockRestored": {
+                    "type": "boolean"
                 }
             },
             "required": [
